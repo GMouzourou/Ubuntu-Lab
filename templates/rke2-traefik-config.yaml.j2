@@ -1,0 +1,34 @@
+apiVersion: helm.cattle.io/v1
+kind: HelmChartConfig
+metadata:
+  name: rke2-traefik
+  namespace: kube-system
+  labels:
+    app.kubernetes.io/managed-by: ubuntu-lab
+spec:
+  valuesContent: |
+    service:
+      spec:
+        type: LoadBalancer
+      annotations:
+        metallb.io/address-pool: lan
+    api:
+      dashboard: false
+    ingressRoute:
+      dashboard:
+        enabled: false
+    ports:
+      traefik:
+        expose:
+          default: false
+      web:
+        http:
+          redirections:
+            entryPoint:
+              to: websecure
+              scheme: https
+              permanent: true
+      websecure:
+        http:
+          tls:
+            enabled: true

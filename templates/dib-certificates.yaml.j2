@@ -1,0 +1,70 @@
+{% for controller in dib_controllers %}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ controller.release }}-controller-tls
+  namespace: {{ dib_namespace }}
+  labels:
+    app.kubernetes.io/managed-by: ubuntu-lab
+spec:
+  secretName: {{ controller.release }}-controller-tls
+  dnsNames:
+    - {{ controller.release }}-svc
+    - {{ controller.release }}-svc.{{ dib_namespace }}
+    - {{ controller.release }}-svc.{{ dib_namespace }}.svc
+    - {{ controller.release }}-svc.{{ dib_namespace }}.svc.cluster.local
+    - {{ controller.release }}-0.{{ controller.release }}-svc.{{ dib_namespace }}.svc.cluster.local
+    - {{ controller.release }}-0.{{ lab_dns_suffix }}
+  ipAddresses:
+    - {{ controller.address }}
+  issuerRef:
+    name: domain-ca-issuer
+    kind: ClusterIssuer
+    group: cert-manager.io
+  isCA: false
+  usages:
+    - digital signature
+    - key encipherment
+    - server auth
+    # Kea HA peers authenticate each other with these certificates.
+    - client auth
+  duration: 2160h
+  renewBefore: 360h
+  privateKey:
+    algorithm: RSA
+    size: 2048
+    rotationPolicy: Always
+{% endfor %}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ dib_primary_release }}-stork-server-tls
+  namespace: {{ dib_namespace }}
+  labels:
+    app.kubernetes.io/managed-by: ubuntu-lab
+spec:
+  secretName: {{ dib_primary_release }}-stork-server-tls
+  dnsNames:
+    - {{ dib_primary_release }}-stork-server
+    - {{ dib_primary_release }}-stork-server.{{ dib_namespace }}
+    - {{ dib_primary_release }}-stork-server.{{ dib_namespace }}.svc
+    - {{ dib_stork_server_host }}
+  ipAddresses:
+    - {{ dib_stork_ip }}
+  issuerRef:
+    name: domain-ca-issuer
+    kind: ClusterIssuer
+    group: cert-manager.io
+  isCA: false
+  usages:
+    - digital signature
+    - key encipherment
+    - server auth
+  duration: 2160h
+  renewBefore: 360h
+  privateKey:
+    algorithm: RSA
+    size: 2048
+    rotationPolicy: Always

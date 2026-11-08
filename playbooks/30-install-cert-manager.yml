@@ -1,0 +1,52 @@
+---
+- name: Install the pinned cert-manager controller, webhook, and CRDs
+  hosts: rke2_servers[0]
+  become: true
+  gather_facts: false
+  vars:
+    chart_name: cert-manager
+    chart_namespace: cert-manager
+    chart_version: "{{ lab_charts.cert_manager.version }}"
+    chart_url: "{{ lab_charts.cert_manager.url }}"
+    chart_sha256: "{{ lab_charts.cert_manager.sha256 }}"
+    chart_values:
+      crds:
+        enabled: true
+        keep: true
+      replicaCount: 2
+      clusterResourceNamespace: cert-manager
+      webhook:
+        replicaCount: 2
+      cainjector:
+        replicaCount: 2
+    cert_manager_kubectl:
+      - /var/lib/rancher/rke2/bin/kubectl
+      - --kubeconfig=/etc/rancher/rke2/rke2.yaml
+      - --request-timeout=330s
+  tasks:
+    - name: Require the initial server first in inventory
+      ansible.builtin.assert:
+        that:
+          - inventory_hostname == rke2_initial_server
+
+    - name: Install the checksum-pinned cert-manager chart
+      ansible.builtin.include_tasks: ../tasks/install-pinned-chart.yml
+
+    - name: Require the certificate and issuer CRDs to be established
+      ansible.builtin.command:
+        argv: "{{ cert_manager_kubectl + ['wait', '--for=condition=Established', '--timeout=300s', 'crd/' ~ item] }}"
+      loop:
+        - certificates.cert-manager.io
+        - certificaterequests.cert-manager.io
+        - issuers.cert-manager.io
+        - clusterissuers.cert-manager.io
+      changed_when: false
+
+    - name: Require the controller, webhook, and CA injector rollouts
+      ansible.builtin.command:
+        argv: "{{ cert_manager_kubectl + ['rollout', 'status', '-n', chart_namespace, 'deployment/' ~ item, '--timeout=300s'] }}"
+      loop:
+        - cert-manager
+        - cert-manager-webhook
+        - cert-manager-cainjector
+      changed_when: false

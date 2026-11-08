@@ -1,0 +1,34 @@
+global_defs {
+    router_id {{ inventory_hostname }}
+    enable_script_security
+    script_user root
+}
+
+vrrp_script check_rke2_backends {
+    script "/usr/bin/python3 /usr/local/libexec/check_haproxy_backends.py"
+    interval 2
+    timeout 3
+    fall 2
+    rise 2
+    weight -70
+}
+
+vrrp_instance VI_RKE2 {
+    state BACKUP
+    interface {{ lan_interface }}
+    virtual_router_id {{ keepalived_virtual_router_id }}
+    priority {{ keepalived_priority }}
+    advert_int 1
+    unicast_src_ip {{ ansible_host }}
+    unicast_peer {
+{% for peer in groups['rke2_servers'] if peer != inventory_hostname %}
+        {{ hostvars[peer].ansible_host }}
+{% endfor %}
+    }
+    virtual_ipaddress {
+        {{ rke2_api_vip }}/{{ lab_subnet.split('/')[-1] }} dev {{ lan_interface }}
+    }
+    track_script {
+        check_rke2_backends
+    }
+}

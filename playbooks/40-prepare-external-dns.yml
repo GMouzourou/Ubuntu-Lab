@@ -1,0 +1,120 @@
+---
+- name: Prepare the dedicated application DNS identity and encrypted Secrets
+  hosts: rke2_servers[0]
+  become: true
+  gather_facts: false
+  vars_files:
+    - ../vars/domain-in-a-box.yml
+    - ../vars/external-dns.yml
+  tasks:
+    - name: Require Secret encryption on every server
+      ansible.builtin.include_tasks: ../tasks/require-secret-encryption.yml
+
+    - name: Read the application DNS namespace ownership
+      ansible.builtin.include_tasks: ../tasks/check-application-namespace.yml
+      vars:
+        application_kubectl: "{{ dib_kubectl }}"
+        application_namespace: "{{ external_dns_namespace }}"
+
+    - name: Create the lab-owned namespace
+      ansible.builtin.include_tasks: ../tasks/create-application-namespace.yml
+      vars:
+        application_kubectl: "{{ dib_kubectl }}"
+        application_namespace: "{{ external_dns_namespace }}"
+
+    - name: Load the dedicated encrypted DNS Vault without displaying it
+      ansible.builtin.include_tasks: ../tasks/load-vault.yml
+      vars:
+        lab_vault_section: external_dns
+        lab_vault_legacy_file: "{{ external_dns_vault_file }}"
+        lab_vault_target: application_credentials
+
+    - name: Resolve the DNS credential without replacing a previously prepared identity
+      ansible.builtin.include_tasks: ../tasks/resolve-application-credential.yml
+      vars:
+        application_kubectl: "{{ dib_kubectl }}"
+        credential_source:
+          credential: external_dns_password
+          namespace: "{{ external_dns_namespace }}"
+          secret: dns-credentials
+          data_key: password
+          generate: true
+          persistent_data: "{{ application_existing_namespace.stdout | length > 0 }}"
+
+    - name: Retain the resolved DNS credential for provisioning
+      ansible.builtin.set_fact:
+        external_dns_credentials: "{{ application_credentials }}"
+      no_log: true
+
+    - name: Import the dedicated password without adoption or rotation
+      ansible.builtin.include_tasks: ../tasks/create-application-secret.yml
+      no_log: true
+      vars:
+        application_kubectl: "{{ dib_kubectl }}"
+        application_secret_namespace: "{{ external_dns_namespace }}"
+        application_secret_name: dns-credentials
+        application_secret_values:
+          password: "{{ external_dns_credentials.external_dns_password }}"
+
+    - name: Import the public root CA without implicit trust rotation
+      ansible.builtin.include_tasks: ../tasks/create-application-secret.yml
+      no_log: true
+      vars:
+        application_kubectl: "{{ dib_kubectl }}"
+        application_secret_namespace: "{{ external_dns_namespace }}"
+        application_secret_name: dns-trust
+        application_secret_values:
+          ca.crt: "{{ lookup('ansible.builtin.file', lab_project_dir ~ '/inventory/pki/root-ca.pem') ~ '\n' }}"
+
+    - name: Require the primary controller before provisioning
+      ansible.builtin.command:
+        argv: "{{ dib_kubectl + ['wait', '-n', dib_namespace, 'pod/' ~ dib_primary_release ~ '-0', '--for=condition=Ready', '--timeout=300s'] }}"
+      changed_when: false
+
+    - name: Stage and reconcile credentials only inside the primary controller
+      block:
+        - name: Create the protected ephemeral provisioning directory
+          ansible.builtin.command:
+            argv: "{{ dib_kubectl + ['exec', '-n', dib_namespace, dib_primary_release ~ '-0', '--', 'install', '-d', '-m', '0700', external_dns_provision_dir] }}"
+          changed_when: false
+
+        - name: Stage the non-secret provisioning configuration
+          ansible.builtin.command:
+            argv: "{{ dib_kubectl + ['exec', '-i', '-n', dib_namespace, dib_primary_release ~ '-0', '--', 'sh', '-ec', 'umask 077; cat > ' ~ ((external_dns_provision_dir
+              ~ '/config.json') | quote)] }}"
+            stdin: "{{ external_dns_provision_config | to_json }}"
+          changed_when: false
+
+        - name: Stage the public CA chain
+          ansible.builtin.command:
+            argv: "{{ dib_kubectl + ['exec', '-i', '-n', dib_namespace, dib_primary_release ~ '-0', '--', 'sh', '-ec', 'umask 077; cat > ' ~ ((external_dns_provision_dir
+              ~ '/ca.pem') | quote)] }}"
+            stdin: "{{ lookup('ansible.builtin.file', lab_project_dir ~ '/inventory/pki/root-ca.pem') }}"
+          changed_when: false
+
+        - name: Stage the password through protected stdin
+          ansible.builtin.command:
+            argv: "{{ dib_kubectl + ['exec', '-i', '-n', dib_namespace, dib_primary_release ~ '-0', '--', 'sh', '-ec', 'umask 077; cat > ' ~ ((external_dns_provision_dir
+              ~ '/password') | quote)] }}"
+            stdin: "{{ external_dns_credentials.external_dns_password }}"
+          changed_when: false
+          no_log: true
+
+        - name: Reconcile the ordinary DNS identity and verify authenticated DNS access
+          ansible.builtin.command:
+            argv: "{{ dib_kubectl + ['exec', '-n', dib_namespace, dib_primary_release ~ '-0', '--', 'dib-external-dns-bridge', 'provision', '--bridge-config', external_dns_provision_dir
+              ~ '/config.json'] }}"
+          register: external_dns_provision
+          changed_when: true
+          no_log: true
+      rescue:
+        - name: Report provisioning failure without revealing credentials
+          ansible.builtin.fail:
+            msg: "ExternalDNS provisioning failed at '{{ ansible_failed_task.name }}'. Check controller logs, CA/hostname verification and account ownership. No implicit
+              password rotation is permitted."
+      always:
+        - name: Remove the controller-local provisioning password and configuration
+          ansible.builtin.command:
+            argv: "{{ dib_kubectl + ['exec', '-n', dib_namespace, dib_primary_release ~ '-0', '--', 'rm', '-f', external_dns_provision_dir ~ '/password', external_dns_provision_dir
+              ~ '/config.json', external_dns_provision_dir ~ '/ca.pem'] }}"
+          changed_when: false

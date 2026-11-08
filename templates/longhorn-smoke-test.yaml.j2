@@ -1,0 +1,56 @@
+{% if longhorn_test_phase == 'writer' %}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: probe
+  namespace: {{ longhorn_test_namespace }}
+spec:
+  storageClassName: longhorn
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 1Gi
+---
+{% endif %}
+apiVersion: v1
+kind: Pod
+metadata:
+  name: {{ longhorn_test_phase }}
+  namespace: {{ longhorn_test_namespace }}
+spec:
+  nodeName: {{ groups['rke2_servers'][0 if longhorn_test_phase == 'writer' else 1] }}
+  automountServiceAccountToken: false
+  restartPolicy: Never
+  securityContext:
+    fsGroup: 65534
+  containers:
+    - name: probe
+      image: {{ longhorn_test_image }}
+{% if longhorn_test_phase == 'writer' %}
+      command: ["sh", "-ec", "printf 'ubuntu-lab-longhorn-v2\\n' > /data/probe; sync; sleep 600"]
+{% else %}
+      command: ["sh", "-ec", "test \"$(cat /data/probe)\" = 'ubuntu-lab-longhorn-v2'; sleep 600"]
+{% endif %}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop: ["ALL"]
+        seccompProfile:
+          type: RuntimeDefault
+      resources:
+        requests:
+          cpu: 10m
+          memory: 8Mi
+        limits:
+          cpu: 100m
+          memory: 32Mi
+      volumeMounts:
+        - name: data
+          mountPath: /data
+  volumes:
+    - name: data
+      persistentVolumeClaim:
+        claimName: probe

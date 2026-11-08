@@ -1,0 +1,319 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ubuntu-lab-dashboard-overview
+  namespace: monitoring
+  labels:
+    app.kubernetes.io/managed-by: ubuntu-lab
+    grafana_dashboard: "1"
+data:
+  overview.json: |
+    {
+      "id": null,
+      "uid": "ubuntu-lab-overview",
+      "title": "Ubuntu-Lab Overview",
+      "tags": ["ubuntu-lab", "ubuntu-lab-overview"],
+      "timezone": "browser",
+      "schemaVersion": 39,
+      "version": 1,
+      "refresh": "30s",
+      "time": {"from": "now-6h", "to": "now"},
+      "links": [{"title": "Ubuntu-Lab service dashboards", "type": "dashboards", "tags": ["ubuntu-lab-service"], "asDropdown": true}],
+      "panels": [
+        {
+          "id": 1,
+          "type": "text",
+          "title": "Reading this overview",
+          "gridPos": {"h": 4, "w": 24, "x": 0, "y": 0},
+          "options": {"mode": "markdown", "content": "A missing series is **No data**, not zero or healthy. Kubernetes readiness is separate from application metrics. PostgreSQL `pg_up` and Valkey `redis_up` report database connectivity; a Prometheus target `up` only reports that a scrape succeeded. BIND/Kea exporter data is not AD replication, SYSVOL, DHCP ownership, or failover validation. Use the dashboard links above for detail."}
+        },
+        {
+          "id": 2,
+          "type": "timeseries",
+          "title": "PostgreSQL pod readiness",
+          "description": "A missing series means the pod or readiness metric is absent; it is not interpreted as ready.",
+          "datasource": {"type": "prometheus", "uid": "prometheus"},
+          "gridPos": {"h": 7, "w": 12, "x": 0, "y": 4},
+          "targets": [{"refId": "A", "expr": "max by (pod) (kube_pod_status_ready{namespace=\"postgres\", condition=\"true\"})", "legendFormat": "{% raw %}{{pod}}{% endraw %}"}],
+          "fieldConfig": {"defaults": {"min": 0, "max": 1, "unit": "short"}, "overrides": []},
+          "options": {"legend": {"showLegend": true, "displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "single", "sort": "none"}}
+        },
+        {
+          "id": 3,
+          "type": "timeseries",
+          "title": "PostgreSQL connectivity (pg_up)",
+          "description": "This exporter metric tests its verified-TLS database connection; target up alone is not database health.",
+          "datasource": {"type": "prometheus", "uid": "prometheus"},
+          "gridPos": {"h": 7, "w": 12, "x": 12, "y": 4},
+          "targets": [{"refId": "A", "expr": "pg_up", "legendFormat": "{% raw %}{{job}}{% endraw %}"}],
+          "fieldConfig": {"defaults": {"min": 0, "max": 1, "unit": "short"}, "overrides": []},
+          "options": {"legend": {"showLegend": true, "displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "single", "sort": "none"}}
+        },
+        {
+          "id": 4,
+          "type": "timeseries",
+          "title": "Valkey pod readiness",
+          "description": "A missing series means the pod or readiness metric is absent; it is not interpreted as ready.",
+          "datasource": {"type": "prometheus", "uid": "prometheus"},
+          "gridPos": {"h": 7, "w": 12, "x": 0, "y": 11},
+          "targets": [{"refId": "A", "expr": "max by (pod) (kube_pod_status_ready{namespace=\"valkey\", condition=\"true\"})", "legendFormat": "{% raw %}{{pod}}{% endraw %}"}],
+          "fieldConfig": {"defaults": {"min": 0, "max": 1, "unit": "short"}, "overrides": []},
+          "options": {"legend": {"showLegend": true, "displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "single", "sort": "none"}}
+        },
+        {
+          "id": 5,
+          "type": "timeseries",
+          "title": "Valkey connectivity (redis_up)",
+          "description": "Exporter-reported Valkey connection status over TLS using a restricted metrics ACL.",
+          "datasource": {"type": "prometheus", "uid": "prometheus"},
+          "gridPos": {"h": 7, "w": 12, "x": 12, "y": 11},
+          "targets": [{"refId": "A", "expr": "redis_up", "legendFormat": "{% raw %}{{job}}{% endraw %}"}],
+          "fieldConfig": {"defaults": {"min": 0, "max": 1, "unit": "short"}, "overrides": []},
+          "options": {"legend": {"showLegend": true, "displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "single", "sort": "none"}}
+        },
+        {
+          "id": 6,
+          "type": "timeseries",
+          "title": "Gitea pod readiness",
+          "description": "Kubernetes readiness is distinct from reachability of Gitea's authenticated metrics endpoint.",
+          "datasource": {"type": "prometheus", "uid": "prometheus"},
+          "gridPos": {"h": 7, "w": 12, "x": 0, "y": 18},
+          "targets": [{"refId": "A", "expr": "max by (pod) (kube_pod_status_ready{namespace=\"gitea\", condition=\"true\"})", "legendFormat": "{% raw %}{{pod}}{% endraw %}"}],
+          "fieldConfig": {"defaults": {"min": 0, "max": 1, "unit": "short"}, "overrides": []},
+          "options": {"legend": {"showLegend": true, "displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "single", "sort": "none"}}
+        },
+        {
+          "id": 7,
+          "type": "timeseries",
+          "title": "Gitea metrics scrape target",
+          "description": "This is scrape reachability only. Check pod readiness and Gitea application panels for service context.",
+          "datasource": {"type": "prometheus", "uid": "prometheus"},
+          "gridPos": {"h": 7, "w": 12, "x": 12, "y": 18},
+          "targets": [{"refId": "A", "expr": "up{job=\"gitea\"}", "legendFormat": "{% raw %}{{pod}}{% endraw %}"}],
+          "fieldConfig": {"defaults": {"min": 0, "max": 1, "unit": "short"}, "overrides": []},
+          "options": {"legend": {"showLegend": true, "displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "single", "sort": "none"}}
+        },
+        {
+          "id": 8,
+          "type": "timeseries",
+          "title": "Domain-controller pod readiness",
+          "description": "Kubernetes readiness is not AD replication or SYSVOL health validation.",
+          "datasource": {"type": "prometheus", "uid": "prometheus"},
+          "gridPos": {"h": 7, "w": 12, "x": 0, "y": 25},
+          "targets": [{"refId": "A", "expr": "max by (pod) (kube_pod_status_ready{namespace=\"dib\", pod=~\"dib-(primary|secondary)-0\", condition=\"true\"})", "legendFormat": "{% raw %}{{pod}}{% endraw %}"}],
+          "fieldConfig": {"defaults": {"min": 0, "max": 1, "unit": "short"}, "overrides": []},
+          "options": {"legend": {"showLegend": true, "displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "single", "sort": "none"}}
+        },
+        {
+          "id": 9,
+          "type": "timeseries",
+          "title": "BIND daemon exporter health",
+          "description": "BIND daemon health only; it does not assert directory replication health.",
+          "datasource": {"type": "prometheus", "uid": "prometheus"},
+          "gridPos": {"h": 7, "w": 12, "x": 12, "y": 25},
+          "targets": [{"refId": "A", "expr": "bind_up", "legendFormat": "{% raw %}{{job}}{% endraw %}"}],
+          "fieldConfig": {"defaults": {"min": 0, "max": 1, "unit": "short"}, "overrides": []},
+          "options": {"legend": {"showLegend": true, "displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "single", "sort": "none"}}
+        },
+        {
+          "id": 10,
+          "type": "timeseries",
+          "title": "Kea DHCPv4 assigned-address counter",
+          "description": "Cumulative daemon metric only; it does not report DHCP HA ownership or failover state.",
+          "datasource": {"type": "prometheus", "uid": "prometheus"},
+          "gridPos": {"h": 7, "w": 12, "x": 0, "y": 32},
+          "targets": [{"refId": "A", "expr": "sum by (job, subnet_id) (kea_dhcp4_addresses_assigned_total)", "legendFormat": "{% raw %}{{job}} subnet={{subnet_id}}{% endraw %}"}],
+          "fieldConfig": {"defaults": {"unit": "short"}, "overrides": []},
+          "options": {"legend": {"showLegend": true, "displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "single", "sort": "none"}}
+        },
+        {
+          "id": 11,
+          "type": "timeseries",
+          "title": "Longhorn volume robustness",
+          "description": "Longhorn manager series are deduplicated across managers; no data is not healthy.",
+          "datasource": {"type": "prometheus", "uid": "prometheus"},
+          "gridPos": {"h": 7, "w": 12, "x": 12, "y": 32},
+          "targets": [{"refId": "A", "expr": "max by (pvc_namespace, pvc, state) (longhorn_volume_robustness == 1)", "legendFormat": "{% raw %}{{pvc_namespace}} / {{pvc}}: {{state}}{% endraw %}"}],
+          "fieldConfig": {"defaults": {"unit": "short"}, "overrides": []},
+          "options": {"legend": {"showLegend": true, "displayMode": "table", "placement": "bottom"}, "tooltip": {"mode": "single", "sort": "none"}}
+        }
+      ]
+    }
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ubuntu-lab-dashboard-longhorn
+  namespace: monitoring
+  labels:
+    app.kubernetes.io/managed-by: ubuntu-lab
+    grafana_dashboard: "1"
+data:
+  longhorn.json: |
+    {
+      "id": null,
+      "uid": "ubuntu-lab-longhorn",
+      "title": "Ubuntu-Lab Longhorn",
+      "tags": ["ubuntu-lab", "ubuntu-lab-service"],
+      "schemaVersion": 39,
+      "version": 1,
+      "refresh": "30s",
+      "time": {"from": "now-6h", "to": "now"},
+      "links": [{"title": "Ubuntu-Lab overview", "type": "link", "url": "/d/ubuntu-lab-overview/ubuntu-lab-overview"}],
+      "panels": [
+        {"id": 1, "type": "timeseries", "title": "Volume states", "description": "One true state per volume; managers are deduplicated.", "datasource": {"type": "prometheus", "uid": "prometheus"}, "gridPos": {"h": 8, "w": 12, "x": 0, "y": 0}, "targets": [{"refId": "A", "expr": "max by (pvc_namespace, pvc, state) (longhorn_volume_state == 1)", "legendFormat": "{% raw %}{{pvc_namespace}} / {{pvc}}: {{state}}{% endraw %}"}], "fieldConfig": {"defaults": {"unit": "short"}, "overrides": []}, "options": {"legend": {"showLegend": true, "displayMode": "table", "placement": "bottom"}, "tooltip": {"mode": "single", "sort": "none"}}},
+        {"id": 2, "type": "timeseries", "title": "Volume robustness", "description": "A missing volume series is not healthy.", "datasource": {"type": "prometheus", "uid": "prometheus"}, "gridPos": {"h": 8, "w": 12, "x": 12, "y": 0}, "targets": [{"refId": "A", "expr": "max by (pvc_namespace, pvc, state) (longhorn_volume_robustness == 1)", "legendFormat": "{% raw %}{{pvc_namespace}} / {{pvc}}: {{state}}{% endraw %}"}], "fieldConfig": {"defaults": {"unit": "short"}, "overrides": []}, "options": {"legend": {"showLegend": true, "displayMode": "table", "placement": "bottom"}, "tooltip": {"mode": "single", "sort": "none"}}},
+        {"id": 3, "type": "timeseries", "title": "Volume actual size", "datasource": {"type": "prometheus", "uid": "prometheus"}, "gridPos": {"h": 8, "w": 12, "x": 0, "y": 8}, "targets": [{"refId": "A", "expr": "max by (pvc_namespace, pvc) (longhorn_volume_actual_size_bytes)", "legendFormat": "{% raw %}{{pvc_namespace}} / {{pvc}}{% endraw %}"}], "fieldConfig": {"defaults": {"unit": "bytes"}, "overrides": []}, "options": {"legend": {"showLegend": true, "displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "single", "sort": "none"}}},
+        {"id": 4, "type": "timeseries", "title": "Node storage used (%)", "datasource": {"type": "prometheus", "uid": "prometheus"}, "gridPos": {"h": 8, "w": 12, "x": 12, "y": 8}, "targets": [{"refId": "A", "expr": "100 * max by (node) (longhorn_node_storage_usage_bytes) / max by (node) (longhorn_node_storage_capacity_bytes)", "legendFormat": "{% raw %}{{node}}{% endraw %}"}], "fieldConfig": {"defaults": {"unit": "percent", "min": 0, "max": 100}, "overrides": []}, "options": {"legend": {"showLegend": true, "displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "single", "sort": "none"}}},
+        {"id": 5, "type": "timeseries", "title": "Running replicas per volume", "description": "Replica data is deduplicated by replica identity across managers.", "datasource": {"type": "prometheus", "uid": "prometheus"}, "gridPos": {"h": 8, "w": 12, "x": 0, "y": 16}, "targets": [{"refId": "A", "expr": "sum by (volume) (max by (volume, replica, state) (longhorn_replica_state{state=\"running\"}))", "legendFormat": "{% raw %}{{volume}}{% endraw %}"}], "fieldConfig": {"defaults": {"unit": "short"}, "overrides": []}, "options": {"legend": {"showLegend": true, "displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "single", "sort": "none"}}},
+        {"id": 6, "type": "timeseries", "title": "Volume read/write throughput", "datasource": {"type": "prometheus", "uid": "prometheus"}, "gridPos": {"h": 8, "w": 12, "x": 12, "y": 16}, "targets": [{"refId": "A", "expr": "max by (pvc_namespace, pvc) (longhorn_volume_read_throughput)", "legendFormat": "{% raw %}read {{pvc_namespace}}/{{pvc}}{% endraw %}"}, {"refId": "B", "expr": "max by (pvc_namespace, pvc) (longhorn_volume_write_throughput)", "legendFormat": "{% raw %}write {{pvc_namespace}}/{{pvc}}{% endraw %}"}], "fieldConfig": {"defaults": {"unit": "Bps"}, "overrides": []}, "options": {"legend": {"showLegend": true, "displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "multi", "sort": "desc"}}}
+      ]
+    }
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ubuntu-lab-dashboard-postgresql
+  namespace: monitoring
+  labels:
+    app.kubernetes.io/managed-by: ubuntu-lab
+    grafana_dashboard: "1"
+data:
+  postgresql.json: |
+    {
+      "id": null,
+      "uid": "ubuntu-lab-postgresql",
+      "title": "Ubuntu-Lab PostgreSQL",
+      "tags": ["ubuntu-lab", "ubuntu-lab-service"],
+      "schemaVersion": 39,
+      "version": 1,
+      "refresh": "30s",
+      "time": {"from": "now-6h", "to": "now"},
+      "links": [{"title": "Ubuntu-Lab overview", "type": "link", "url": "/d/ubuntu-lab-overview/ubuntu-lab-overview"}],
+      "panels": [
+        {"id": 1, "type": "stat", "title": "Database connection (pg_up)", "description": "Exporter reports whether its TLS-verified PostgreSQL connection works; no series means unknown.", "datasource": {"type": "prometheus", "uid": "prometheus"}, "gridPos": {"h": 6, "w": 8, "x": 0, "y": 0}, "targets": [{"refId": "A", "expr": "pg_up", "instant": true}], "fieldConfig": {"defaults": {"min": 0, "max": 1, "unit": "short"}, "overrides": []}, "options": {"reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": false}, "orientation": "auto", "textMode": "auto", "colorMode": "value", "graphMode": "none", "justifyMode": "auto"}},
+        {"id": 2, "type": "timeseries", "title": "Database transactions per second", "datasource": {"type": "prometheus", "uid": "prometheus"}, "gridPos": {"h": 8, "w": 16, "x": 8, "y": 0}, "targets": [{"refId": "A", "expr": "sum by (datname) (rate(pg_stat_database_xact_commit{datname!~\"template.*\"}[5m]))", "legendFormat": "{% raw %}{{datname}}{% endraw %}"}], "fieldConfig": {"defaults": {"unit": "ops"}, "overrides": []}, "options": {"legend": {"showLegend": true, "displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "single", "sort": "none"}}},
+        {"id": 3, "type": "timeseries", "title": "Active sessions by database and state", "datasource": {"type": "prometheus", "uid": "prometheus"}, "gridPos": {"h": 8, "w": 12, "x": 0, "y": 8}, "targets": [{"refId": "A", "expr": "sum by (datname, state) (pg_stat_activity_count)", "legendFormat": "{% raw %}{{datname}} / {{state}}{% endraw %}"}], "fieldConfig": {"defaults": {"unit": "short"}, "overrides": []}, "options": {"legend": {"showLegend": true, "displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "single", "sort": "none"}}},
+        {"id": 4, "type": "timeseries", "title": "Database rows returned per second", "datasource": {"type": "prometheus", "uid": "prometheus"}, "gridPos": {"h": 8, "w": 12, "x": 12, "y": 8}, "targets": [{"refId": "A", "expr": "sum by (datname) (rate(pg_stat_database_tup_returned{datname!~\"template.*\"}[5m]))", "legendFormat": "{% raw %}{{datname}}{% endraw %}"}], "fieldConfig": {"defaults": {"unit": "ops"}, "overrides": []}, "options": {"legend": {"showLegend": true, "displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "single", "sort": "none"}}},
+        {"id": 5, "type": "timeseries", "title": "Exporter scrape error", "description": "Exporter/database scrape status; inspect pg_up and target up separately.", "datasource": {"type": "prometheus", "uid": "prometheus"}, "gridPos": {"h": 8, "w": 12, "x": 0, "y": 16}, "targets": [{"refId": "A", "expr": "pg_exporter_last_scrape_error", "legendFormat": "last scrape error"}], "fieldConfig": {"defaults": {"min": 0, "max": 1, "unit": "short"}, "overrides": []}, "options": {"legend": {"showLegend": true, "displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "single", "sort": "none"}}}
+      ]
+    }
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ubuntu-lab-dashboard-valkey
+  namespace: monitoring
+  labels:
+    app.kubernetes.io/managed-by: ubuntu-lab
+    grafana_dashboard: "1"
+data:
+  valkey.json: |
+    {
+      "id": null,
+      "uid": "ubuntu-lab-valkey",
+      "title": "Ubuntu-Lab Valkey",
+      "tags": ["ubuntu-lab", "ubuntu-lab-service"],
+      "schemaVersion": 39,
+      "version": 1,
+      "refresh": "30s",
+      "time": {"from": "now-6h", "to": "now"},
+      "links": [{"title": "Ubuntu-Lab overview", "type": "link", "url": "/d/ubuntu-lab-overview/ubuntu-lab-overview"}],
+      "panels": [
+        {"id": 1, "type": "stat", "title": "Valkey connection (redis_up)", "description": "Exporter connection uses verified TLS and its dedicated restricted ACL. No series is unknown.", "datasource": {"type": "prometheus", "uid": "prometheus"}, "gridPos": {"h": 6, "w": 8, "x": 0, "y": 0}, "targets": [{"refId": "A", "expr": "redis_up", "instant": true}], "fieldConfig": {"defaults": {"min": 0, "max": 1, "unit": "short"}, "overrides": []}, "options": {"reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": false}, "orientation": "auto", "textMode": "auto", "colorMode": "value", "graphMode": "none", "justifyMode": "auto"}},
+        {"id": 2, "type": "timeseries", "title": "Memory used", "datasource": {"type": "prometheus", "uid": "prometheus"}, "gridPos": {"h": 8, "w": 16, "x": 8, "y": 0}, "targets": [{"refId": "A", "expr": "redis_memory_used_bytes", "legendFormat": "{% raw %}{{job}}{% endraw %}"}], "fieldConfig": {"defaults": {"unit": "bytes"}, "overrides": []}, "options": {"legend": {"showLegend": true, "displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "single", "sort": "none"}}},
+        {"id": 3, "type": "timeseries", "title": "Connected clients", "datasource": {"type": "prometheus", "uid": "prometheus"}, "gridPos": {"h": 8, "w": 12, "x": 0, "y": 8}, "targets": [{"refId": "A", "expr": "redis_connected_clients", "legendFormat": "{% raw %}{{job}}{% endraw %}"}], "fieldConfig": {"defaults": {"unit": "short"}, "overrides": []}, "options": {"legend": {"showLegend": true, "displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "single", "sort": "none"}}},
+        {"id": 4, "type": "timeseries", "title": "Commands processed per second", "datasource": {"type": "prometheus", "uid": "prometheus"}, "gridPos": {"h": 8, "w": 12, "x": 12, "y": 8}, "targets": [{"refId": "A", "expr": "rate(redis_commands_processed_total[5m])", "legendFormat": "{% raw %}{{job}}{% endraw %}"}], "fieldConfig": {"defaults": {"unit": "ops"}, "overrides": []}, "options": {"legend": {"showLegend": true, "displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "single", "sort": "none"}}},
+        {"id": 5, "type": "timeseries", "title": "Keyspace keys", "datasource": {"type": "prometheus", "uid": "prometheus"}, "gridPos": {"h": 8, "w": 12, "x": 0, "y": 16}, "targets": [{"refId": "A", "expr": "redis_db_keys", "legendFormat": "{% raw %}{{db}}{% endraw %}"}], "fieldConfig": {"defaults": {"unit": "short"}, "overrides": []}, "options": {"legend": {"showLegend": true, "displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "single", "sort": "none"}}},
+        {"id": 6, "type": "timeseries", "title": "Exporter scrape status", "datasource": {"type": "prometheus", "uid": "prometheus"}, "gridPos": {"h": 8, "w": 12, "x": 12, "y": 16}, "targets": [{"refId": "A", "expr": "up{job=\"ubuntu-lab-valkey-exporter\"}", "legendFormat": "scrape target"}], "fieldConfig": {"defaults": {"min": 0, "max": 1, "unit": "short"}, "overrides": []}, "options": {"legend": {"showLegend": true, "displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "single", "sort": "none"}}}
+      ]
+    }
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ubuntu-lab-dashboard-gitea
+  namespace: monitoring
+  labels:
+    app.kubernetes.io/managed-by: ubuntu-lab
+    grafana_dashboard: "1"
+data:
+  gitea.json: |
+    {
+      "id": null,
+      "uid": "ubuntu-lab-gitea",
+      "title": "Ubuntu-Lab Gitea",
+      "tags": ["ubuntu-lab", "ubuntu-lab-service"],
+      "schemaVersion": 39,
+      "version": 1,
+      "refresh": "30s",
+      "time": {"from": "now-6h", "to": "now"},
+      "links": [{"title": "Ubuntu-Lab overview", "type": "link", "url": "/d/ubuntu-lab-overview/ubuntu-lab-overview"}],
+      "panels": [
+        {"id": 1, "type": "timeseries", "title": "Gitea repositories", "description": "Application metric from Gitea's bearer-token-protected endpoint; a missing series is not zero.", "datasource": {"type": "prometheus", "uid": "prometheus"}, "gridPos": {"h": 8, "w": 12, "x": 0, "y": 0}, "targets": [{"refId": "A", "expr": "gitea_repositories", "legendFormat": "repositories"}], "fieldConfig": {"defaults": {"unit": "short"}, "overrides": []}, "options": {"legend": {"showLegend": true, "displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "single", "sort": "none"}}},
+        {"id": 2, "type": "timeseries", "title": "Gitea users", "datasource": {"type": "prometheus", "uid": "prometheus"}, "gridPos": {"h": 8, "w": 12, "x": 12, "y": 0}, "targets": [{"refId": "A", "expr": "gitea_users", "legendFormat": "users"}], "fieldConfig": {"defaults": {"unit": "short"}, "overrides": []}, "options": {"legend": {"showLegend": true, "displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "single", "sort": "none"}}},
+        {"id": 3, "type": "timeseries", "title": "Gitea issues", "datasource": {"type": "prometheus", "uid": "prometheus"}, "gridPos": {"h": 8, "w": 12, "x": 0, "y": 8}, "targets": [{"refId": "A", "expr": "gitea_issues", "legendFormat": "issues"}], "fieldConfig": {"defaults": {"unit": "short"}, "overrides": []}, "options": {"legend": {"showLegend": true, "displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "single", "sort": "none"}}},
+        {"id": 4, "type": "timeseries", "title": "HTTP accesses per second", "datasource": {"type": "prometheus", "uid": "prometheus"}, "gridPos": {"h": 8, "w": 12, "x": 12, "y": 8}, "targets": [{"refId": "A", "expr": "rate(gitea_accesses[5m])", "legendFormat": "{% raw %}{{method}} {{code}}{% endraw %}"}], "fieldConfig": {"defaults": {"unit": "reqps"}, "overrides": []}, "options": {"legend": {"showLegend": true, "displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "single", "sort": "none"}}},
+        {"id": 5, "type": "timeseries", "title": "Gitea process memory", "datasource": {"type": "prometheus", "uid": "prometheus"}, "gridPos": {"h": 8, "w": 12, "x": 0, "y": 16}, "targets": [{"refId": "A", "expr": "process_resident_memory_bytes{job=\"gitea\"}", "legendFormat": "resident memory"}], "fieldConfig": {"defaults": {"unit": "bytes"}, "overrides": []}, "options": {"legend": {"showLegend": true, "displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "single", "sort": "none"}}},
+        {"id": 6, "type": "timeseries", "title": "Authenticated scrape target", "description": "Target up means the authenticated scrape succeeded; use Gitea metrics and Kubernetes readiness for service context.", "datasource": {"type": "prometheus", "uid": "prometheus"}, "gridPos": {"h": 8, "w": 12, "x": 12, "y": 16}, "targets": [{"refId": "A", "expr": "up{job=\"gitea\"}", "legendFormat": "scrape target"}], "fieldConfig": {"defaults": {"min": 0, "max": 1, "unit": "short"}, "overrides": []}, "options": {"legend": {"showLegend": true, "displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "single", "sort": "none"}}}
+      ]
+    }
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ubuntu-lab-dashboard-bind
+  namespace: monitoring
+  labels:
+    app.kubernetes.io/managed-by: ubuntu-lab
+    grafana_dashboard: "1"
+data:
+  bind.json: |
+    {
+      "id": null,
+      "uid": "ubuntu-lab-bind",
+      "title": "Ubuntu-Lab BIND",
+      "tags": ["ubuntu-lab", "ubuntu-lab-service"],
+      "schemaVersion": 39,
+      "version": 1,
+      "refresh": "30s",
+      "time": {"from": "now-6h", "to": "now"},
+      "links": [{"title": "Ubuntu-Lab overview", "type": "link", "url": "/d/ubuntu-lab-overview/ubuntu-lab-overview"}],
+      "panels": [
+        {"id": 1, "type": "stat", "title": "BIND exporter daemon status", "description": "Daemon status only; this does not validate AD replication or SYSVOL.", "datasource": {"type": "prometheus", "uid": "prometheus"}, "gridPos": {"h": 6, "w": 8, "x": 0, "y": 0}, "targets": [{"refId": "A", "expr": "bind_up", "instant": true, "legendFormat": "{% raw %}{{job}}{% endraw %}"}], "fieldConfig": {"defaults": {"min": 0, "max": 1, "unit": "short"}, "overrides": []}, "options": {"reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": false}, "orientation": "auto", "textMode": "auto", "colorMode": "value", "graphMode": "none", "justifyMode": "auto"}},
+        {"id": 2, "type": "timeseries", "title": "Incoming DNS requests per second", "datasource": {"type": "prometheus", "uid": "prometheus"}, "gridPos": {"h": 8, "w": 16, "x": 8, "y": 0}, "targets": [{"refId": "A", "expr": "sum by (job) (rate(bind_incoming_requests_total[5m]))", "legendFormat": "{% raw %}{{job}}{% endraw %}"}], "fieldConfig": {"defaults": {"unit": "reqps"}, "overrides": []}, "options": {"legend": {"showLegend": true, "displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "single", "sort": "none"}}},
+        {"id": 3, "type": "timeseries", "title": "Resolver cache hit ratio", "datasource": {"type": "prometheus", "uid": "prometheus"}, "gridPos": {"h": 8, "w": 12, "x": 0, "y": 8}, "targets": [{"refId": "A", "expr": "max by (job) (bind_resolver_cache_hit_ratio)", "legendFormat": "{% raw %}{{job}}{% endraw %}"}], "fieldConfig": {"defaults": {"unit": "percentunit", "min": 0, "max": 1}, "overrides": []}, "options": {"legend": {"showLegend": true, "displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "single", "sort": "none"}}},
+        {"id": 4, "type": "timeseries", "title": "DNS query errors per second", "datasource": {"type": "prometheus", "uid": "prometheus"}, "gridPos": {"h": 8, "w": 12, "x": 12, "y": 8}, "targets": [{"refId": "A", "expr": "sum by (job) (rate(bind_query_errors_total[5m]))", "legendFormat": "{% raw %}{{job}}{% endraw %}"}], "fieldConfig": {"defaults": {"unit": "reqps"}, "overrides": []}, "options": {"legend": {"showLegend": true, "displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "single", "sort": "none"}}},
+        {"id": 5, "type": "timeseries", "title": "Zone transfer failures per second", "datasource": {"type": "prometheus", "uid": "prometheus"}, "gridPos": {"h": 8, "w": 12, "x": 0, "y": 16}, "targets": [{"refId": "A", "expr": "sum by (job) (rate(bind_zone_transfer_failure_total[5m]))", "legendFormat": "{% raw %}{{job}}{% endraw %}"}], "fieldConfig": {"defaults": {"unit": "ops"}, "overrides": []}, "options": {"legend": {"showLegend": true, "displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "single", "sort": "none"}}},
+        {"id": 6, "type": "timeseries", "title": "Scrape target status", "description": "Scrape reachability only. This is not AD/DNS client validation.", "datasource": {"type": "prometheus", "uid": "prometheus"}, "gridPos": {"h": 8, "w": 12, "x": 12, "y": 16}, "targets": [{"refId": "A", "expr": "up{namespace=\"dib\", endpoint=\"bind-metrics\"}", "legendFormat": "{% raw %}{{job}}{% endraw %}"}], "fieldConfig": {"defaults": {"min": 0, "max": 1, "unit": "short"}, "overrides": []}, "options": {"legend": {"showLegend": true, "displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "single", "sort": "none"}}}
+      ]
+    }
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ubuntu-lab-dashboard-kea
+  namespace: monitoring
+  labels:
+    app.kubernetes.io/managed-by: ubuntu-lab
+    grafana_dashboard: "1"
+data:
+  kea.json: |
+    {
+      "id": null,
+      "uid": "ubuntu-lab-kea",
+      "title": "Ubuntu-Lab Kea DHCP",
+      "tags": ["ubuntu-lab", "ubuntu-lab-service"],
+      "schemaVersion": 39,
+      "version": 1,
+      "refresh": "30s",
+      "time": {"from": "now-6h", "to": "now"},
+      "links": [{"title": "Ubuntu-Lab overview", "type": "link", "url": "/d/ubuntu-lab-overview/ubuntu-lab-overview"}],
+      "panels": [
+        {"id": 1, "type": "timeseries", "title": "DHCPv4 addresses assigned (cumulative)", "description": "Protocol metric only; it does not report HA ownership or failover state.", "datasource": {"type": "prometheus", "uid": "prometheus"}, "gridPos": {"h": 8, "w": 12, "x": 0, "y": 0}, "targets": [{"refId": "A", "expr": "sum by (job, subnet_id) (kea_dhcp4_addresses_assigned_total)", "legendFormat": "{% raw %}{{job}} subnet={{subnet_id}}{% endraw %}"}], "fieldConfig": {"defaults": {"unit": "short"}, "overrides": []}, "options": {"legend": {"showLegend": true, "displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "single", "sort": "none"}}},
+        {"id": 2, "type": "timeseries", "title": "DHCPv4 packets received per second", "datasource": {"type": "prometheus", "uid": "prometheus"}, "gridPos": {"h": 8, "w": 12, "x": 12, "y": 0}, "targets": [{"refId": "A", "expr": "sum by (job, subnet_id) (rate(kea_dhcp4_packets_received_total[5m]))", "legendFormat": "{% raw %}{{job}} subnet={{subnet_id}}{% endraw %}"}], "fieldConfig": {"defaults": {"unit": "pps"}, "overrides": []}, "options": {"legend": {"showLegend": true, "displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "single", "sort": "none"}}},
+        {"id": 3, "type": "timeseries", "title": "DHCPv4 packets sent per second", "datasource": {"type": "prometheus", "uid": "prometheus"}, "gridPos": {"h": 8, "w": 12, "x": 0, "y": 8}, "targets": [{"refId": "A", "expr": "sum by (job, subnet_id) (rate(kea_dhcp4_packets_sent_total[5m]))", "legendFormat": "{% raw %}{{job}} subnet={{subnet_id}}{% endraw %}"}], "fieldConfig": {"defaults": {"unit": "pps"}, "overrides": []}, "options": {"legend": {"showLegend": true, "displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "single", "sort": "none"}}},
+        {"id": 4, "type": "timeseries", "title": "DHCPv4 allocation failures per second", "datasource": {"type": "prometheus", "uid": "prometheus"}, "gridPos": {"h": 8, "w": 12, "x": 12, "y": 8}, "targets": [{"refId": "A", "expr": "sum by (job, subnet_id) (rate(kea_dhcp4_global4_allocation_fail_total[5m]))", "legendFormat": "{% raw %}{{job}} subnet={{subnet_id}}{% endraw %}"}], "fieldConfig": {"defaults": {"unit": "ops"}, "overrides": []}, "options": {"legend": {"showLegend": true, "displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "single", "sort": "none"}}},
+        {"id": 5, "type": "timeseries", "title": "Kea exporter target status", "description": "A scrape target is not a DHCP service or HA-state health check.", "datasource": {"type": "prometheus", "uid": "prometheus"}, "gridPos": {"h": 8, "w": 24, "x": 0, "y": 16}, "targets": [{"refId": "A", "expr": "up{namespace=\"dib\", endpoint=\"kea-metrics\"}", "legendFormat": "{% raw %}{{job}}{% endraw %}"}], "fieldConfig": {"defaults": {"min": 0, "max": 1, "unit": "short"}, "overrides": []}, "options": {"legend": {"showLegend": true, "displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "single", "sort": "none"}}}
+      ]
+    }

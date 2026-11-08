@@ -1,0 +1,14 @@
+token: "{{ rke2_token }}"
+node-ip: "{{ ansible_host }}"
+secrets-encryption: true
+ingress-controller: traefik
+cni:
+  - multus
+  - canal
+tls-san:
+  - "{{ rke2_api_vip }}"
+{% if inventory_hostname == rke2_initial_server %}
+cluster-init: true
+{% else %}
+server: "https://{{ hostvars[rke2_initial_server].ansible_host }}:9345"
+{% endif %}

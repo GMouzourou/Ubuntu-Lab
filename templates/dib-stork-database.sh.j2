@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# Runs inside the PostgreSQL pod. Ensures the Stork role and database exist
+# using the passwords already stored in the database chart's Secret.
+set -euo pipefail
+export PGPASSWORD="$POSTGRES_PASSWORD"
+psql_admin() {
+    psql -v ON_ERROR_STOP=1 -X -q -U "$POSTGRES_USER" -d postgres "$@"
+}
+
+{% if dib_reset_stork_database | default(false) %}
+psql_admin -c 'DROP DATABASE IF EXISTS stork WITH (FORCE)'
+echo changed
+{% endif %}
+if [[ -z "$(psql_admin -tAc "SELECT 1 FROM pg_roles WHERE rolname = 'stork'")" ]]; then
+    printf '%s\n' "CREATE ROLE stork LOGIN PASSWORD :'password';" | psql_admin -v password="$APP_PASSWORD"
+    echo changed
+fi
+if [[ -z "$(psql_admin -tAc "SELECT 1 FROM pg_database WHERE datname = 'stork'")" ]]; then
+    psql_admin -c 'CREATE DATABASE stork OWNER stork'
+    echo changed
+fi

@@ -1,0 +1,170 @@
+---
+- name: Prepare Domain-In-A-Box namespace, credentials, keys, certificates and networks
+  hosts: rke2_servers[0]
+  become: true
+  gather_facts: false
+  vars_files:
+    - ../vars/domain-in-a-box.yml
+  tasks:
+    - name: Require consistent inventory inputs
+      ansible.builtin.assert:
+        that:
+          - inventory_errors | length == 0
+          - groups['rke2_servers'] | map('extract', hostvars, 'lan_interface') | unique | list | length == 1
+        fail_msg: >-
+          {{ inventory_errors | join('; ') }}. The Stork LAN attachment can start on any node, so every
+          node must use the same LAN interface name.
+      vars:
+        inventory_errors: "{{ groups['rke2_servers'] | map('extract', hostvars) | list | lab_inventory_errors(hostvars[inventory_hostname]) }}"
+
+    - name: Require Secret encryption on every server
+      ansible.builtin.include_tasks: ../tasks/require-secret-encryption.yml
+
+    - name: Read any existing Domain-In-A-Box namespace
+      ansible.builtin.include_tasks: ../tasks/check-application-namespace.yml
+      vars:
+        application_kubectl: "{{ dib_kubectl }}"
+        application_namespace: "{{ dib_namespace }}"
+
+    - name: Create the project-owned namespace
+      ansible.builtin.include_tasks: ../tasks/create-application-namespace.yml
+      vars:
+        application_kubectl: "{{ dib_kubectl }}"
+        application_namespace: "{{ dib_namespace }}"
+
+    - name: Check for persisted domain controller claims before importing credentials
+      ansible.builtin.command:
+        argv: "{{ dib_kubectl + ['get', 'pvc', '-n', dib_namespace, '-o', 'name'] }}"
+      register: dib_existing_claims
+      changed_when: false
+
+    - name: Load only the encrypted application Vault into memory
+      ansible.builtin.include_tasks: ../tasks/load-vault.yml
+      vars:
+        lab_vault_section: applications
+        lab_vault_legacy_file: "{{ lab_project_dir }}/inventory/application-vault.yml"
+        lab_vault_target: application_credentials
+
+    - name: Resolve domain credentials from their original Secrets
+      ansible.builtin.include_tasks: ../tasks/resolve-application-credential.yml
+      loop:
+        - credential: domain_admin_password
+          namespace: "{{ dib_namespace }}"
+          secret: dib-credentials
+          data_key: domain-admin-password
+          persistent_data: "{{ dib_existing_claims.stdout | length > 0 }}"
+        - credential: stork_database_password
+          namespace: postgres
+          secret: postgres-auth
+          data_key: user-password
+          required: true
+        - credential: stork_ldap_password
+          namespace: "{{ dib_namespace }}"
+          secret: dib-credentials
+          data_key: stork-ldap-password
+          generate: true
+          persistent_data: "{{ dib_existing_claims.stdout | length > 0 }}"
+      loop_control:
+        loop_var: credential_source
+        label: "{{ credential_source.credential }}"
+      vars:
+        application_kubectl: "{{ dib_kubectl }}"
+
+    - name: Create or validate the immutable domain credentials
+      ansible.builtin.include_tasks: ../tasks/create-application-secret.yml
+      no_log: true
+      vars:
+        application_kubectl: "{{ dib_kubectl }}"
+        application_secret_namespace: "{{ dib_namespace }}"
+        application_secret_name: dib-credentials
+        application_secret_values:
+          domain-admin-password: "{{ application_credentials.domain_admin_password }}"
+          stork-db-password: "{{ application_credentials.stork_database_password }}"
+          stork-ldap-password: "{{ application_credentials.stork_ldap_password }}"
+        application_persistent_data_exists: "{{ dib_existing_claims.stdout | length > 0 }}"
+
+    - name: Read existing SYSVOL synchronization Secret metadata
+      ansible.builtin.command:
+        argv: "{{ dib_kubectl + ['get', 'secret/' ~ item, '-n', dib_namespace, '--ignore-not-found', '-o', 'jsonpath={.type} {.metadata.labels.app\\.kubernetes\\\
+          .io/managed-by}'] }}"
+      loop: [dib-sysvol-writer, dib-sysvol-reader]
+      register: dib_sysvol_secrets
+      changed_when: false
+
+    - name: Require SYSVOL Secrets to be lab-owned and present as a pair
+      ansible.builtin.assert:
+        that:
+          - dib_sysvol_secrets.results | map(attribute='stdout') | select | list | length in [0, 2]
+          - dib_sysvol_secrets.results | map(attribute='stdout') | select | reject('equalto', 'Opaque ubuntu-lab') | list | length == 0
+        fail_msg: Create or restore both lab-owned SYSVOL synchronization Secrets together.
+
+    - name: Install the SYSVOL key helper
+      ansible.builtin.template:
+        src: "{{ lab_project_dir }}/templates/dib-sysvol-keys.sh.j2"
+        dest: /usr/local/sbin/ubuntu-lab-dib-sysvol-keys
+        owner: root
+        group: root
+        mode: "0700"
+
+    - name: Create the paired SYSVOL Secrets without writing keys to persistent storage
+      ansible.builtin.command:
+        argv: [/usr/local/sbin/ubuntu-lab-dib-sysvol-keys, create]
+      when: dib_sysvol_secrets.results | map(attribute='stdout') | select | list | length == 0
+      changed_when: true
+
+    - name: Verify the SYSVOL key pairs match each other and the writer address
+      ansible.builtin.command:
+        argv: [/usr/local/sbin/ubuntu-lab-dib-sysvol-keys, verify]
+      changed_when: false
+
+    - name: Require the workload CA issuer
+      ansible.builtin.command:
+        argv: "{{ dib_kubectl + ['wait', 'clusterissuer/domain-ca-issuer', '--for=condition=Ready', '--timeout=300s'] }}"
+      changed_when: false
+
+    - name: Read existing certificates and the Stork network
+      ansible.builtin.command:
+        argv: "{{ dib_kubectl + ['get', item, '-n', dib_namespace, '--ignore-not-found', '-o', 'jsonpath={.metadata.labels.app\\.kubernetes\\.io/managed-by}'] }}"
+      loop: "{{ dib_owned_objects }}"
+      register: dib_existing_objects
+      changed_when: false
+      vars:
+        dib_owned_objects: &dib_owned_objects
+          - certificate/{{ dib_primary_release }}-controller-tls
+          - certificate/{{ dib_secondary_release }}-controller-tls
+          - certificate/{{ dib_primary_release }}-stork-server-tls
+          - network-attachment-definitions.k8s.cni.cncf.io/{{ dib_stork_network_name }}
+
+    - name: Refuse adopting certificates or networks this lab did not create
+      ansible.builtin.assert:
+        that:
+          - dib_existing_objects.results | map(attribute='stdout') | reject('in', ['', 'ubuntu-lab']) | list | length == 0
+
+    - name: Request controller and Stork certificates from the workload CA
+      ansible.builtin.command:
+        argv: "{{ dib_kubectl + ['apply', '-f', '-'] }}"
+        stdin: "{{ lookup('ansible.builtin.template', lab_project_dir ~ '/templates/dib-certificates.yaml.j2') }}"
+      register: dib_certificate_apply
+      changed_when: "' created' in dib_certificate_apply.stdout or ' configured' in dib_certificate_apply.stdout"
+
+    - name: Require each certificate to be Ready
+      ansible.builtin.command:
+        argv: "{{ dib_kubectl + ['wait', item, '-n', dib_namespace, '--for=condition=Ready', '--timeout=300s'] }}"
+      loop: "{{ dib_owned_objects | select('match', '^certificate/') }}"
+      changed_when: false
+      vars:
+        dib_owned_objects: *dib_owned_objects
+
+    - name: Define the Stork server LAN attachment
+      ansible.builtin.command:
+        argv: "{{ dib_kubectl + ['apply', '-f', '-'] }}"
+        stdin: "{{ lookup('ansible.builtin.template', lab_project_dir ~ '/templates/dib-stork-network.yaml.j2') }}"
+      register: dib_network_apply
+      changed_when: "' created' in dib_network_apply.stdout or ' configured' in dib_network_apply.stdout"
+
+    - name: Ensure the Stork role and database exist without changing credentials
+      ansible.builtin.command:
+        argv: "{{ dib_kubectl + ['exec', '-i', '-n', 'postgres', 'statefulset/postgres', '-c', 'postgresql', '--', 'bash', '-s'] }}"
+        stdin: "{{ lookup('ansible.builtin.template', lab_project_dir ~ '/templates/dib-stork-database.sh.j2') }}"
+      register: dib_stork_database
+      changed_when: "'changed' in dib_stork_database.stdout"

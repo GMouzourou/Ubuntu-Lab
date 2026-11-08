@@ -1,0 +1,118 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+LAN_INTERFACE={{ lan_interface }}
+MACVLAN_INTERFACE={{ macvlan_interface }}
+SHIM_IP={{ macvlan_shim_ip }}
+PREFIX_LENGTH={{ lab_subnet.split('/')[-1] }}
+LAN_SUBNET={{ lab_subnet }}
+DIB_ADDRESSES=({{ dib_primary_ip }} {{ dib_secondary_ip }} {{ dib_stork_ip }})
+GATEWAY={{ lab_gateway }}
+ROUTE_TABLE={{ macvlan_route_table }}
+RULE_PRIORITY={{ macvlan_rule_priority }}
+
+fail() {
+    printf '%s\n' "$1" >&2
+    exit 1
+}
+
+route_output() {
+    local table="$1"
+    shift
+    local output
+
+    if output="$(ip -4 route show table "$table" "$@" 2>&1)"; then
+        printf '%s' "$output"
+    elif [[ "$output" == *"FIB table does not exist"* ]]; then
+        return 0
+    else
+        fail "Unable to inspect routes in table $table: $output"
+    fi
+}
+
+if ip link show dev "$MACVLAN_INTERFACE" >/dev/null 2>&1; then
+    link_info="$(ip -d -o link show dev "$MACVLAN_INTERFACE")"
+    [[ "$link_info" == *"$MACVLAN_INTERFACE@$LAN_INTERFACE:"* ]] || fail "Existing $MACVLAN_INTERFACE is not attached to $LAN_INTERFACE"
+    [[ "$link_info" == *"macvlan mode bridge"* ]] || fail "Existing $MACVLAN_INTERFACE is not a bridge-mode macvlan"
+else
+    ip link add "$MACVLAN_INTERFACE" link "$LAN_INTERFACE" type macvlan mode bridge
+fi
+
+addresses="$(ip -4 -o address show dev "$MACVLAN_INTERFACE" scope global)"
+if [[ -n "$addresses" ]]; then
+    address_count="$(printf '%s\n' "$addresses" | wc -l)"
+    [[ "$address_count" -eq 1 && "$addresses" == *"inet $SHIM_IP/$PREFIX_LENGTH"* ]] || fail "Existing global address on $MACVLAN_INTERFACE does not match the inventory"
+fi
+ip address replace "$SHIM_IP/$PREFIX_LENGTH" dev "$MACVLAN_INTERFACE" noprefixroute
+ip link set dev "$MACVLAN_INTERFACE" up
+
+# Existing shims may still have the connected route created before noprefixroute.
+shim_subnet_route="$(route_output main exact "$LAN_SUBNET" dev "$MACVLAN_INTERFACE" proto kernel)"
+if [[ -n "$shim_subnet_route" ]]; then
+    [[ "$shim_subnet_route" == *"src $SHIM_IP"* ]] || fail "Unexpected connected shim route: $shim_subnet_route"
+    ip route del "$LAN_SUBNET" dev "$MACVLAN_INTERFACE" proto kernel scope link src "$SHIM_IP" table main
+fi
+
+ensure_link_route() {
+    local table="$1"
+    local destination="$2"
+    local route
+    route="$(route_output "$table" exact "$destination")"
+    if [[ -n "$route" ]]; then
+        [[ "$route" == *"dev $MACVLAN_INTERFACE"* && "$route" == *"scope link"* ]] || fail "Conflicting route for $destination in table $table: $route"
+    else
+        if [[ "$table" == "main" ]]; then
+            ip route add "$destination" dev "$MACVLAN_INTERFACE" scope link proto static
+        else
+            ip route add "$destination" dev "$MACVLAN_INTERFACE" scope link proto static table "$table"
+        fi
+    fi
+}
+
+for address in "${DIB_ADDRESSES[@]}"; do
+    ensure_link_route main "$address/32"
+    ensure_link_route "$ROUTE_TABLE" "$address/32"
+done
+
+# Host routes left by a previous inventory would keep diverting a reassigned LAN address into the shim.
+prune_stale_link_routes() {
+    local table="$1"
+    local routes destination
+    routes="$(route_output "$table" dev "$MACVLAN_INTERFACE" proto static scope link)"
+    while read -r destination _; do
+        destination="${destination%/32}"
+        [[ -z "$destination" || "$destination" == default || "$destination" == */* ]] && continue
+        printf '%s\n' "${DIB_ADDRESSES[@]}" | grep -qxF "$destination" && continue
+        ip route del "$destination/32" dev "$MACVLAN_INTERFACE" proto static scope link table "$table"
+    done <<< "$routes"
+}
+
+prune_stale_link_routes main
+prune_stale_link_routes "$ROUTE_TABLE"
+
+default_route="$(route_output "$ROUTE_TABLE" default)"
+if [[ -n "$default_route" ]]; then
+    [[ "$default_route" == *"via $GATEWAY dev $MACVLAN_INTERFACE"* ]] || fail "Conflicting default route in table $ROUTE_TABLE: $default_route"
+else
+    ip route add default via "$GATEWAY" dev "$MACVLAN_INTERFACE" onlink table "$ROUTE_TABLE"
+fi
+
+rules="$(ip -4 rule show)"
+source_rules="$(printf '%s\n' "$rules" | awk -v ip="$SHIM_IP" '
+    $2 == "from" && ($3 == ip || $3 == ip "/32") {
+        if ($3 == ip "/32") $3 = ip
+        $1 = $1
+        print
+    }')"
+priority_rules="$(printf '%s\n' "$rules" | awk -v priority="$RULE_PRIORITY:" '
+    $1 == priority {
+        if ($2 == "from" && $3 ~ /\/32$/) sub(/\/32$/, "", $3)
+        $1 = $1
+        print
+    }')"
+expected_rule="$RULE_PRIORITY: from $SHIM_IP lookup $ROUTE_TABLE"
+if [[ -n "$source_rules" || -n "$priority_rules" ]]; then
+    [[ "$source_rules" == "$expected_rule" && "$priority_rules" == "$expected_rule" ]] || fail "Conflicting policy rule at priority $RULE_PRIORITY or for source $SHIM_IP/32"
+else
+    ip rule add from "$SHIM_IP/32" lookup "$ROUTE_TABLE" priority "$RULE_PRIORITY"
+fi

@@ -1,0 +1,363 @@
+---
+- name: Gate new NVMe enrollment and validate existing approved disks
+  hosts: rke2_servers
+  become: true
+  gather_facts: false
+  any_errors_fatal: true
+  tasks:
+    - name: Require explicit operator approval for dedicated whole-NVMe use
+      ansible.builtin.assert:
+        that:
+          - longhorn_provision_approved | default(false) | bool
+        fail_msg: Review each inventory NVMe and explicitly approve provisioning before setting longhorn_provision_approved=true.
+
+    - name: Check whether Longhorn node resources exist
+      ansible.builtin.command:
+        argv:
+          - /var/lib/rancher/rke2/bin/kubectl
+          - --kubeconfig=/etc/rancher/rke2/rke2.yaml
+          - get
+          - crd
+          - nodes.longhorn.io
+          - --ignore-not-found
+          - -o=name
+      delegate_to: "{{ rke2_initial_server }}"
+      run_once: true
+      register: longhorn_node_crd
+      changed_when: false
+
+    - name: Read existing Longhorn disk enrollment
+      ansible.builtin.command:
+        argv:
+          - /var/lib/rancher/rke2/bin/kubectl
+          - --kubeconfig=/etc/rancher/rke2/rke2.yaml
+          - get
+          - nodes.longhorn.io
+          - "{{ inventory_hostname }}"
+          - -n
+          - longhorn-system
+          - --ignore-not-found
+          - -o=json
+      delegate_to: "{{ rke2_initial_server }}"
+      register: longhorn_node_query
+      changed_when: false
+      when: longhorn_node_crd.stdout | length > 0
+
+    - name: Determine whether this node already has enrolled disks
+      ansible.builtin.set_fact:
+        longhorn_current_node: "{{ longhorn_node_query.stdout | from_json if longhorn_node_query.stdout | default('') | length > 0 else {} }}"
+
+    - name: Check the protected disk identity record
+      ansible.builtin.stat:
+        path: /var/lib/ubuntu-lab/longhorn-approved-disk.json
+      register: longhorn_disk_record
+
+    - name: Read the protected disk identity record
+      ansible.builtin.slurp:
+        src: /var/lib/ubuntu-lab/longhorn-approved-disk.json
+      register: longhorn_record_content
+      when: longhorn_disk_record.stat.exists
+
+    - name: Refuse to adopt existing disks without the original identity record
+      ansible.builtin.assert:
+        that:
+          - longhorn_disk_record.stat.exists
+      when: longhorn_current_node.get('spec', {}).get('disks', {}) | length > 0
+
+    - name: Refuse to reenroll a previously initialized disk after its cluster record disappeared
+      ansible.builtin.assert:
+        that:
+          - (longhorn_record_content.content | b64decode | from_json).get('disk_uuid', '') == ''
+        fail_msg: Previously initialized storage lost its enrollment; investigate recovery rather than initializing it again.
+      when:
+        - longhorn_disk_record.stat.exists
+        - longhorn_current_node.get('spec', {}).get('disks', {}) | length == 0
+
+    - name: Inspect a disk before any new enrollment
+      when: longhorn_current_node.get('spec', {}).get('disks', {}) | length == 0
+      block:
+        - name: Recheck host, inventory disk, OS separation, and IOMMU isolation
+          ansible.builtin.command:
+            argv: [python3, "-"]
+            stdin: "{{ lookup('ansible.builtin.file', lab_project_dir ~ '/scripts/inspect_node.py') }}"
+            stdin_add_newline: false
+          environment:
+            LAB_EXPECTED_HOSTNAME: "{{ inventory_hostname }}"
+            LAB_PRIMARY_INTERFACE: "{{ lan_interface }}"
+            LAB_EXPECTED_IP: "{{ ansible_host }}"
+            LAB_API_VIP: "{{ rke2_api_vip }}"
+            LAB_EXPECTED_MAC: "{{ lan_mac | default('') }}"
+            LAB_NVME_ID: "{{ longhorn_nvme_id }}"
+            LAB_NVME_CAPACITY_BYTES: "{{ longhorn_nvme_capacity_bytes | default('') }}"
+          register: longhorn_disk_inspection
+          changed_when: false
+
+        - name: Require safe hardware and sufficient hugepages
+          ansible.builtin.assert:
+            that:
+              - observed.errors | length == 0
+              - observed.architecture == 'x86_64'
+              - observed.cpu_sse4_2
+              - observed.kernel_release is version('6.7', '>=')
+              - observed.hugepages_size_kib == 2048
+              - observed.hugepages_free >= 1024
+            fail_msg: "{{ observed.errors | join('; ') }}; check CPU, kernel, and free 2 MiB hugepages."
+          vars:
+            observed: "{{ longhorn_disk_inspection.stdout | from_json }}"
+
+        - name: Refuse disks with partitions or other child devices
+          ansible.builtin.command:
+            argv: [lsblk, --noheadings, --output, TYPE, "--", "{{ longhorn_nvme_id }}"]
+          register: longhorn_disk_types
+          changed_when: false
+          failed_when: longhorn_disk_types.rc != 0 or longhorn_disk_types.stdout | trim != 'disk'
+
+        - name: Read existing disk signatures without changing them
+          ansible.builtin.command:
+            argv: [wipefs, --no-act, --json, "--", "{{ longhorn_nvme_id }}"]
+          register: longhorn_disk_signatures
+          changed_when: false
+
+        - name: Refuse unexpected signatures rather than automatically wiping data
+          ansible.builtin.assert:
+            that:
+              - (longhorn_disk_signatures.stdout | from_json).signatures | default([], true) | length == 0
+            fail_msg: Disk signatures need separate investigation and targeted cleanup approval; nothing has been wiped.
+
+        - name: Retain the verified initial disk identity
+          ansible.builtin.set_fact:
+            longhorn_approved_disk: "{{ (longhorn_disk_inspection.stdout | from_json).storage }}"
+
+    - name: Reuse the identity of an already enrolled disk
+      ansible.builtin.set_fact:
+        longhorn_approved_disk: "{{ longhorn_record_content.content | b64decode | from_json }}"
+      when: longhorn_current_node.get('spec', {}).get('disks', {}) | length > 0
+
+    - name: Require recorded identity to match inventory
+      ansible.builtin.assert:
+        that:
+          - longhorn_approved_disk.stable_id == longhorn_nvme_id
+          - longhorn_approved_disk.capacity_bytes is integer
+          - longhorn_approved_disk.capacity_bytes > 0
+          - longhorn_nvme_capacity_bytes is not defined or longhorn_approved_disk.capacity_bytes == longhorn_nvme_capacity_bytes
+          - longhorn_approved_disk.pci_bdf is match('^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\\.[0-7]$')
+
+    - name: Define the only permitted disk enrollment
+      ansible.builtin.set_fact:
+        longhorn_desired_disks:
+          approved-nvme:
+            allowScheduling: true
+            diskDriver: auto
+            diskType: block
+            evictionRequested: false
+            path: "{{ longhorn_approved_disk.pci_bdf }}"
+            storageReserved: 0
+            tags: []
+
+    - name: Refuse changes to existing disk configuration or disk UUID
+      ansible.builtin.assert:
+        that:
+          - longhorn_current_node.spec.disks == longhorn_desired_disks
+          - longhorn_approved_disk.disk_uuid is defined
+          - longhorn_current_node.status.diskStatus['approved-nvme'].diskUUID == longhorn_approved_disk.disk_uuid
+      when: longhorn_current_node.get('spec', {}).get('disks', {}) | length > 0
+
+    - name: Verify the controller still has an isolated IOMMU group
+      ansible.builtin.command:
+        argv:
+          - ls
+          - "/sys/bus/pci/devices/{{ longhorn_approved_disk.pci_bdf }}/iommu_group/devices"
+      register: longhorn_iommu_devices
+      changed_when: false
+      failed_when: longhorn_iommu_devices.rc != 0 or longhorn_iommu_devices.stdout | trim != longhorn_approved_disk.pci_bdf
+
+    - name: Require the SPDK and NVMe TCP modules to be loaded
+      ansible.builtin.command:
+        argv: [test, -d, "/sys/module/{{ item }}"]
+      loop: [vfio_pci, uio_pci_generic, nvme_tcp]
+      changed_when: false
+
+    - name: Ensure the documented encryption and device-mapper utilities are installed
+      ansible.builtin.apt:
+        name: [cryptsetup, dmsetup]
+        state: present
+
+    - name: Create protected provisioning record storage
+      ansible.builtin.file:
+        path: /var/lib/ubuntu-lab
+        state: directory
+        owner: root
+        group: root
+        mode: "0700"
+
+    - name: Preserve the verified identity before Longhorn claims the controller
+      ansible.builtin.copy:
+        content: "{{ longhorn_approved_disk | to_nice_json }}\n"
+        dest: /var/lib/ubuntu-lab/longhorn-approved-disk.json
+        owner: root
+        group: root
+        mode: "0600"
+
+- name: Install pinned Longhorn V2 and enroll only approved controllers
+  hosts: rke2_servers[0]
+  become: true
+  gather_facts: false
+  vars:
+    chart_name: longhorn
+    chart_namespace: longhorn-system
+    chart_version: "{{ lab_charts.longhorn.version }}"
+    chart_url: "{{ lab_charts.longhorn.url }}"
+    chart_sha256: "{{ lab_charts.longhorn.sha256 }}"
+    chart_values:
+      persistence:
+        defaultClass: true
+        defaultClassReplicaCount: 2
+        dataEngine: v2
+      csi:
+        kubeletRootDir: /var/lib/kubelet
+      defaultSettings:
+        allowCollectingLonghornUsageMetrics: false
+        createDefaultDiskLabeledNodes: true
+        v1DataEngine: false
+        v2DataEngine: true
+        defaultReplicaCount: '{"v1":"2","v2":"2"}'
+        replicaSoftAntiAffinity: false
+        storageOverProvisioningPercentage: 100
+        guaranteedInstanceManagerCPU: '{"v1":"0","v2":"12"}'
+        dataEngineCPUMask: "0x3"
+    longhorn_kubectl:
+      - /var/lib/rancher/rke2/bin/kubectl
+      - --kubeconfig=/etc/rancher/rke2/rke2.yaml
+      - --request-timeout=330s
+  tasks:
+    - name: Require prerequisites to have passed on every inventory node
+      ansible.builtin.assert:
+        that:
+          - inventory_hostname == rke2_initial_server
+          - hostvars[item].longhorn_approved_disk is defined
+          - hostvars[item].longhorn_desired_disks is defined
+      loop: "{{ groups['rke2_servers'] }}"
+
+    - name: Refuse labels that would enable automatic disk creation
+      ansible.builtin.command:
+        argv: "{{ longhorn_kubectl + ['get', 'nodes', '-l', 'node.longhorn.io/create-default-disk=true', '-o', 'name'] }}"
+      register: longhorn_auto_disk_nodes
+      changed_when: false
+      failed_when: longhorn_auto_disk_nodes.rc != 0 or longhorn_auto_disk_nodes.stdout | trim != ''
+
+    - name: Read Kubernetes allocatable resources
+      ansible.builtin.command:
+        argv: "{{ longhorn_kubectl + ['get', 'nodes', '-o', 'json'] }}"
+      register: longhorn_kubernetes_nodes
+      changed_when: false
+
+    - name: Verify kubelet sees the required hugepages and SPDK CPU reservation
+      ansible.builtin.command:
+        argv:
+          - python3
+          - -c
+          - |
+            import re, sys
+            from decimal import Decimal
+            cpu, hugepages = sys.argv[1:]
+            cores = Decimal(cpu[:-1]) / 1000 if cpu.endswith("m") else Decimal(cpu)
+            match = re.fullmatch(r"([0-9]+)(Ki|Mi|Gi|Ti)?", hugepages)
+            assert match, "Unrecognized hugepage resource quantity"
+            units = {None: 1, "Ki": 1024, "Mi": 1024**2, "Gi": 1024**3, "Ti": 1024**4}
+            assert int(match[1]) * units[match[2]] >= 2 * 1024**3, "Kubelet must expose at least 2 GiB of hugepages"
+            assert cores * Decimal("0.12") >= 2, "The 12% SPDK CPU reservation must cover two polling cores"
+          - "{{ item.status.allocatable.cpu }}"
+          - "{{ item.status.allocatable['hugepages-2Mi'] }}"
+      loop: "{{ (longhorn_kubernetes_nodes.stdout | from_json)['items'] }}"
+      loop_control:
+        label: "{{ item.metadata.name }}"
+      changed_when: false
+
+    - name: Install the pinned Longhorn chart
+      ansible.builtin.include_tasks: ../tasks/install-pinned-chart.yml
+
+    - name: Wait for the manager on all three nodes
+      ansible.builtin.command:
+        argv: "{{ longhorn_kubectl + ['rollout', 'status', 'daemonset/longhorn-manager', '-n', chart_namespace, '--timeout=300s'] }}"
+      changed_when: false
+
+    - name: Wait for Longhorn node registration
+      ansible.builtin.command:
+        argv: "{{ longhorn_kubectl + ['get', 'nodes.longhorn.io', item, '-n', chart_namespace, '-o', 'name'] }}"
+      loop: "{{ groups['rke2_servers'] }}"
+      register: longhorn_node_registration
+      changed_when: false
+      retries: 60
+      delay: 5
+      until: longhorn_node_registration.rc == 0
+
+    - name: Read node disks before enrollment
+      ansible.builtin.command:
+        argv: "{{ longhorn_kubectl + ['get', 'nodes.longhorn.io', item, '-n', chart_namespace, '-o', 'json'] }}"
+      loop: "{{ groups['rke2_servers'] }}"
+      register: longhorn_nodes_before
+      changed_when: false
+
+    - name: Refuse unexpected automatically created or manually enrolled disks
+      ansible.builtin.assert:
+        that:
+          - disks | length == 0 or disks == hostvars[item].longhorn_desired_disks
+      vars:
+        node_result: "{{ longhorn_nodes_before.results | selectattr('item', 'equalto', item) | first }}"
+        disks: "{{ (node_result.stdout | from_json).spec.disks }}"
+      loop: "{{ groups['rke2_servers'] }}"
+
+    - name: Enroll the approved whole-NVMe controller only when no disks exist
+      ansible.builtin.command:
+        argv: "{{ longhorn_kubectl + ['patch', 'nodes.longhorn.io', item.item, '-n', chart_namespace, '--type=merge', '-p', {'spec': {'disks': hostvars[item.item].longhorn_desired_disks}}
+          | to_json] }}"
+      loop: "{{ longhorn_nodes_before.results }}"
+      loop_control:
+        label: "{{ item.item }}"
+      when: (item.stdout | from_json).spec.disks | length == 0
+      changed_when: true
+
+    - name: Wait for each NVMe disk to be Ready and schedulable
+      ansible.builtin.command:
+        argv: "{{ longhorn_kubectl + ['get', 'nodes.longhorn.io', item, '-n', chart_namespace, '-o', 'json'] }}"
+      loop: "{{ groups['rke2_servers'] }}"
+      register: longhorn_ready_node
+      changed_when: false
+      retries: 90
+      delay: 10
+      until: >-
+        longhorn_ready_node.rc == 0 and
+        ((longhorn_ready_node.stdout | from_json).status.diskStatus.get('approved-nvme', {}).get('conditions', []) |
+        selectattr('type', 'equalto', 'Ready') | selectattr('status', 'equalto', 'True') | list | length == 1) and
+        ((longhorn_ready_node.stdout | from_json).status.diskStatus.get('approved-nvme', {}).get('conditions', []) |
+        selectattr('type', 'equalto', 'Schedulable') | selectattr('status', 'equalto', 'True') | list | length == 1)
+
+    - name: Require native NVMe drivers and plausible capacities
+      ansible.builtin.assert:
+        that:
+          - disk.diskDriver == 'nvme'
+          - disk.storageMaximum | int > hostvars[item].longhorn_approved_disk.capacity_bytes | int * 0.9
+          - disk.storageMaximum | int <= hostvars[item].longhorn_approved_disk.capacity_bytes | int
+          - disk.diskUUID | length > 0
+      vars:
+        node_result: "{{ longhorn_ready_node.results | selectattr('item', 'equalto', item) | first }}"
+        disk: "{{ (node_result.stdout | from_json).status.diskStatus['approved-nvme'] }}"
+      loop: "{{ groups['rke2_servers'] }}"
+
+    - name: Preserve the disk UUID for non-destructive rerun validation
+      ansible.builtin.copy:
+        content: "{{ hostvars[item.item].longhorn_approved_disk | combine({'disk_uuid': (item.stdout | from_json).status.diskStatus['approved-nvme'].diskUUID}) |
+          to_nice_json }}\n"
+        dest: /var/lib/ubuntu-lab/longhorn-approved-disk.json
+        owner: root
+        group: root
+        mode: "0600"
+      delegate_to: "{{ item.item }}"
+      loop: "{{ longhorn_ready_node.results }}"
+      loop_control:
+        label: "{{ item.item }}"
+
+    - name: Wait for the CSI node plugin
+      ansible.builtin.command:
+        argv: "{{ longhorn_kubectl + ['rollout', 'status', 'daemonset/longhorn-csi-plugin', '-n', chart_namespace, '--timeout=300s'] }}"
+      changed_when: false

@@ -1,0 +1,108 @@
+---
+- name: Validate inventory
+  ansible.builtin.import_playbook: playbooks/00-preflight.yml
+  tags: [preflight]
+
+- name: Inspect hosts before first-time preparation
+  ansible.builtin.import_playbook: playbooks/00-host-preflight.yml
+  tags: [host-inspection, never]
+
+- name: Prepare host configuration
+  ansible.builtin.import_playbook: playbooks/10-prepare-hosts.yml
+  tags: [host]
+
+- name: Distribute the public root CA
+  ansible.builtin.import_playbook: playbooks/10-configure-ca-trust.yml
+  tags: [host]
+
+- name: Stage the custom RKE2 CAs
+  ansible.builtin.import_playbook: playbooks/20-prepare-rke2-ca.yml
+  tags: [cluster]
+
+- name: Bootstrap RKE2
+  ansible.builtin.import_playbook: playbooks/20-bootstrap-rke2.yml
+  tags: [cluster]
+
+- name: Configure the API VIP and load balancer
+  ansible.builtin.import_playbook: playbooks/20-configure-load-balancer.yml
+  tags: [cluster]
+
+- name: Configure containerd AppArmor
+  ansible.builtin.import_playbook: playbooks/20-configure-containerd-apparmor.yml
+  tags: [cluster]
+
+- name: Install Helm
+  ansible.builtin.import_playbook: playbooks/20-install-helm.yml
+  tags: [cluster]
+
+- name: Install MetalLB
+  ansible.builtin.import_playbook: playbooks/30-install-metallb.yml
+  tags: [platform]
+
+- name: Install cert-manager
+  ansible.builtin.import_playbook: playbooks/30-install-cert-manager.yml
+  tags: [platform]
+
+- name: Configure the workload signing CA
+  ansible.builtin.import_playbook: playbooks/30-configure-workload-ca.yml
+  tags: [platform]
+
+- name: Configure workload ingress TLS
+  ansible.builtin.import_playbook: playbooks/30-configure-workload-tls.yml
+  tags: [platform]
+
+- name: Install PostgreSQL before domain and application dependencies
+  ansible.builtin.import_playbook: playbooks/30-install-postgresql.yml
+  tags: [dependencies]
+
+- name: Install Valkey before application dependencies
+  ansible.builtin.import_playbook: playbooks/30-install-valkey.yml
+  tags: [dependencies]
+
+- name: Prepare domain credentials and certificates
+  ansible.builtin.import_playbook: playbooks/40-prepare-domain-in-a-box.yml
+  tags: [domain]
+
+- name: Install the domain controllers
+  ansible.builtin.import_playbook: playbooks/40-install-domain-in-a-box.yml
+  tags: [domain]
+
+- name: Install Gitea
+  ansible.builtin.import_playbook: playbooks/50-install-gitea.yml
+  tags: [apps]
+
+- name: Install Rancher
+  ansible.builtin.import_playbook: playbooks/50-install-rancher.yml
+  tags: [apps]
+
+- name: Install monitoring
+  ansible.builtin.import_playbook: playbooks/50-install-monitoring.yml
+  tags: [apps]
+
+- name: Prepare the optional ExternalDNS bridge
+  ansible.builtin.import_playbook: playbooks/40-prepare-external-dns.yml
+  tags: [external-dns, never]
+
+- name: Install the optional ExternalDNS bridge
+  ansible.builtin.import_playbook: playbooks/40-install-external-dns.yml
+  tags: [external-dns, never]
+
+- name: Validate Multus
+  ansible.builtin.import_playbook: playbooks/90-validate-multus.yml
+  tags: [validate]
+
+- name: Validate Longhorn
+  ansible.builtin.import_playbook: playbooks/90-validate-longhorn.yml
+  tags: [validate]
+
+- name: Validate MetalLB
+  ansible.builtin.import_playbook: playbooks/90-validate-metallb.yml
+  tags: [validate]
+
+- name: Validate workload TLS
+  ansible.builtin.import_playbook: playbooks/90-validate-workload-tls.yml
+  tags: [validate]
+
+- name: Validate the domain controllers
+  ansible.builtin.import_playbook: playbooks/90-validate-domain-in-a-box.yml
+  tags: [validate]

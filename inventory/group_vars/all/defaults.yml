@@ -1,0 +1,14 @@
+---
+lab_project_dir: "{{ playbook_dir | dirname }}"
+lab_vault_file: "{{ lab_project_dir }}/inventory/vault.yml"
+rke2_initial_server: "{{ groups.get('rke2_servers', []) | first | default('') }}"
+dib_primary_node: "{{ rke2_initial_server }}"
+dib_secondary_node: "{{ (groups.get('rke2_servers', []) + ['', ''])[1] }}"
+keepalived_priority: "{{ 150 - 10 * groups['rke2_servers'].index(inventory_hostname) if inventory_hostname in groups.get('rke2_servers', []) else 0 }}"
+macvlan_interface: macvlan-host
+macvlan_route_table: 100
+macvlan_rule_priority: 100
+longhorn_v2_hugepages_2m: 2048
+rke2_api_proxy_port: 7443
+rke2_registration_proxy_port: 7345
+keepalived_virtual_router_id: 4

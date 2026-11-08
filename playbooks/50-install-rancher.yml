@@ -1,0 +1,418 @@
+---
+- name: Install pinned Rancher with protected local and directory credentials
+  hosts: rke2_servers[0]
+  become: true
+  gather_facts: false
+  vars_files:
+    - ../vars/domain-in-a-box.yml
+  vars:
+    chart_name: rancher
+    chart_namespace: cattle-system
+    chart_version: "{{ lab_charts.rancher.version }}"
+    chart_url: "{{ lab_charts.rancher.url }}"
+    chart_sha256: "{{ lab_charts.rancher.sha256 }}"
+    rancher_image_digest: "{{ lab_images.rancher_digest }}"
+    rancher_hostname: "rancher.{{ lab_dns_suffix }}"
+    application_domain_dn: "{{ 'DC=' ~ (lab_dns_suffix.split('.') | join(',DC=')) }}"
+    application_directory_account: rancher-ldap
+    application_directory_description: Ubuntu-Lab Rancher LDAP search identity
+    application_kubectl: "{{ dib_kubectl }}"
+    rancher_persistent_data_exists: >-
+      {{ rancher_existing_release.stdout | from_json | length > 0 or
+         rancher_directory_before.stdout == 'present' or
+         rancher_existing_crds.stdout_lines | select('search', '[.](management|provisioning|fleet|catalog)[.]cattle[.]io$') | list | length > 0 }}
+    chart_values:
+      hostname: "{{ rancher_hostname }}"
+      replicas: 3
+      antiAffinity: required
+      agentTLSMode: strict
+      privateCA: true
+      image:
+        tag: "{{ lab_images.rancher_tag }}@{{ rancher_image_digest }}"
+      ingress:
+        ingressClassName: traefik
+        pathType: Prefix
+        tls:
+          source: secret
+          secretName: rancher-tls
+      useBundledSystemChart: true
+      resources:
+        requests: { cpu: 500m, memory: 1Gi }
+      extraEnv:
+        - name: CATTLE_BOOTSTRAP_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: rancher-bootstrap-auth
+              key: password
+  tasks:
+    - name: Require consistent inventory and the initial server first
+      ansible.builtin.assert:
+        that:
+          - inventory_hostname == rke2_initial_server
+          - inventory_errors | length == 0
+          - lab_dns_suffix is match('^[A-Za-z0-9]+(?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9]+(?:[A-Za-z0-9-]*[A-Za-z0-9])?)+$')
+          - dib_primary_release is match('^[a-z0-9](?:[-a-z0-9]*[a-z0-9])?$')
+          - dib_secondary_release is match('^[a-z0-9](?:[-a-z0-9]*[a-z0-9])?$')
+        fail_msg: "Check the inventory, DNS suffix and controller release names: {{ inventory_errors | join('; ') }}"
+      vars:
+        inventory_errors: "{{ groups['rke2_servers'] | map('extract', hostvars) | list | lab_inventory_errors(hostvars[inventory_hostname]) }}"
+
+    - name: Load only the encrypted application Vault into memory
+      ansible.builtin.include_tasks: ../tasks/load-vault.yml
+      vars:
+        lab_vault_section: applications
+        lab_vault_legacy_file: "{{ lab_project_dir }}/inventory/application-vault.yml"
+        lab_vault_target: application_credentials
+
+    - name: Require Secret encryption on every server
+      ansible.builtin.include_tasks: ../tasks/require-secret-encryption.yml
+
+    - name: Require the workload issuer and directory controllers
+      ansible.builtin.command:
+        argv: "{{ application_kubectl + item }}"
+      loop:
+        - [wait, clusterissuer/domain-ca-issuer, --for=condition=Ready, --timeout=300s]
+        - [rollout, status, statefulset/dib-primary, -n, dib, --timeout=300s]
+        - [rollout, status, statefulset/dib-secondary, -n, dib, --timeout=300s]
+      changed_when: false
+
+    - name: Read any existing Rancher namespace
+      ansible.builtin.include_tasks: ../tasks/check-application-namespace.yml
+      vars:
+        application_namespace: "{{ chart_namespace }}"
+
+    - name: Read the existing Rancher release
+      ansible.builtin.command:
+        argv:
+          - /usr/local/bin/helm
+          - --kubeconfig=/etc/rancher/rke2/rke2.yaml
+          - list
+          - --all
+          - --namespace
+          - "{{ chart_namespace }}"
+          - --filter
+          - "^{{ chart_name }}$"
+          - --output=json
+      register: rancher_existing_release
+      changed_when: false
+
+    - name: Read existing Rancher management CRDs
+      ansible.builtin.command:
+        argv: "{{ application_kubectl + ['get', 'crd', '-o', 'name'] }}"
+      register: rancher_existing_crds
+      changed_when: false
+
+    - name: Refuse reusing Rancher management CRDs without the existing release
+      ansible.builtin.assert:
+        that:
+          - rancher_existing_crds.stdout_lines | select('search', '[.](management|provisioning|fleet|catalog)[.]cattle[.]io$') | list | length == 0 or
+            rancher_existing_release.stdout | from_json | length > 0
+        fail_msg: Existing Rancher management resources require an explicit compatibility and ownership review.
+
+    - name: Read existing Rancher chart values
+      ansible.builtin.command:
+        argv:
+          - /usr/local/bin/helm
+          - --kubeconfig=/etc/rancher/rke2/rke2.yaml
+          - get
+          - values
+          - rancher
+          - --namespace
+          - "{{ chart_namespace }}"
+          - --output=json
+      register: rancher_existing_values
+      changed_when: false
+      when: rancher_existing_release.stdout | from_json | length > 0
+
+    - name: Refuse implicit Rancher upgrades or failed-release recovery
+      ansible.builtin.assert:
+        that:
+          - (rancher_existing_release.stdout | from_json)[0].status == 'deployed'
+          - rancher_existing_values.stdout | from_json == chart_values
+        fail_msg: Rancher upgrades and failed-release recovery require a reviewed procedure for its bootstrap Secret.
+      when: rancher_existing_release.stdout | from_json | length > 0
+
+    - name: Create the project-owned Rancher namespace
+      ansible.builtin.include_tasks: ../tasks/create-application-namespace.yml
+      vars:
+        application_namespace: "{{ chart_namespace }}"
+
+    - name: Inspect the lab-owned Rancher directory identity
+      ansible.builtin.command:
+        argv: "{{ application_kubectl + ['exec', '-i', '-n', dib_namespace, dib_primary_release ~ '-0', '-c', 'domain-server', '--', 'bash', '-c', lookup('ansible.builtin.template',
+          lab_project_dir ~ '/templates/application-directory.sh.j2'), '--', 'inspect'] }}"
+      register: rancher_directory_before
+      changed_when: false
+
+    - name: Resolve Rancher credentials without replacing existing identities
+      ansible.builtin.include_tasks: ../tasks/resolve-application-credential.yml
+      loop:
+        - credential: domain_admin_password
+          namespace: "{{ dib_namespace }}"
+          secret: dib-credentials
+          data_key: domain-admin-password
+          required: true
+        - credential: rancher_admin_password
+          namespace: "{{ chart_namespace }}"
+          secret: rancher-bootstrap-auth
+          data_key: password
+          persistent_data: "{{ rancher_persistent_data_exists }}"
+        - credential: rancher_ldap_password
+          namespace: "{{ chart_namespace }}"
+          secret: rancher-ldap-auth
+          data_key: password
+          generate: true
+          persistent_data: "{{ rancher_persistent_data_exists }}"
+      loop_control:
+        loop_var: credential_source
+        label: "{{ credential_source.credential }}"
+
+    - name: Require distinct strong Rancher credentials
+      ansible.builtin.assert:
+        that:
+          - application_credentials.rancher_admin_password is match('^[A-Za-z0-9_-]{20,}$')
+          - application_credentials.rancher_ldap_password is match('^[A-Za-z0-9_-]{20,}$')
+          - application_credentials.rancher_admin_password != application_credentials.rancher_ldap_password
+        fail_msg: Rancher administrator and LDAP credentials must be distinct, strong and URL-safe.
+      no_log: true
+
+    - name: Create or validate the initial local administrator Secret
+      ansible.builtin.include_tasks: ../tasks/create-application-secret.yml
+      no_log: true
+      vars:
+        application_secret_namespace: "{{ chart_namespace }}"
+        application_secret_name: rancher-bootstrap-auth
+        application_secret_values:
+          password: "{{ application_credentials.rancher_admin_password }}"
+        application_persistent_data_exists: "{{ rancher_persistent_data_exists }}"
+
+    - name: Create or validate the LDAP search identity Secret
+      ansible.builtin.include_tasks: ../tasks/create-application-secret.yml
+      no_log: true
+      vars:
+        application_secret_namespace: "{{ chart_namespace }}"
+        application_secret_name: rancher-ldap-auth
+        application_secret_values:
+          username: "{{ application_directory_account }}"
+          password: "{{ application_credentials.rancher_ldap_password }}"
+        application_persistent_data_exists: "{{ rancher_persistent_data_exists }}"
+
+    - name: Provision or verify the unprivileged LDAP account and both verified LDAPS binds
+      ansible.builtin.command:
+        argv: "{{ application_kubectl + ['exec', '-i', '-n', dib_namespace, dib_primary_release ~ '-0', '-c', 'domain-server', '--', 'bash', '-c', lookup('ansible.builtin.template',
+          lab_project_dir ~ '/templates/application-directory.sh.j2'), '--', 'ensure'] }}"
+        stdin: "{{ application_credentials.rancher_ldap_password }}"
+      register: rancher_directory_ensure
+      until: rancher_directory_ensure.rc == 0
+      retries: 12
+      delay: 5
+      changed_when: rancher_directory_before.stdout == 'absent'
+      no_log: true
+
+    - name: Create or validate the public private-CA chain for Rancher agents
+      ansible.builtin.include_tasks: ../tasks/create-application-secret.yml
+      no_log: true
+      vars:
+        application_secret_namespace: "{{ chart_namespace }}"
+        application_secret_name: tls-ca
+        application_secret_values:
+          cacerts.pem: "{{ lookup('ansible.builtin.file', lab_project_dir ~ '/inventory/pki/workload-intermediate-ca.pem') ~ '\n' ~ lookup('ansible.builtin.file',
+            lab_project_dir ~ '/inventory/pki/root-ca.pem') ~ '\n' }}"
+        application_persistent_data_exists: "{{ rancher_persistent_data_exists }}"
+
+    - name: Configure the owned Rancher certificate and wait for readiness
+      ansible.builtin.include_tasks: ../tasks/configure-application-certificate.yml
+      vars:
+        application_certificate_name: rancher-tls
+        application_certificate_template: rancher-certificate.yaml.j2
+
+    - name: Install the checksum-pinned Rancher chart without credentials in Helm values
+      ansible.builtin.include_tasks: ../tasks/install-pinned-chart.yml
+
+    - name: Require the Rancher rollout
+      ansible.builtin.command:
+        argv: "{{ application_kubectl + ['rollout', 'status', 'deployment/rancher', '-n', chart_namespace, '--timeout=600s'] }}"
+      changed_when: false
+
+    - name: Read the HTTPS load-balancer address
+      ansible.builtin.command:
+        argv: "{{ application_kubectl + ['get', 'service/rke2-traefik', '-n', 'kube-system', '-o', 'jsonpath={.status.loadBalancer.ingress[0].ip}'] }}"
+      register: rancher_load_balancer
+      changed_when: false
+
+    - name: Require an assigned HTTPS address
+      ansible.builtin.assert:
+        that:
+          - rancher_load_balancer.stdout is match('^[0-9]+(?:\.[0-9]+){3}$')
+        fail_msg: Rancher needs an assigned IPv4 Traefik load-balancer address before DNS can be created.
+
+    - name: Create only the owned Rancher DNS record or verify it is unchanged
+      ansible.builtin.command:
+        argv: "{{ application_kubectl + ['exec', '-i', '-n', dib_namespace, dib_primary_release ~ '-0', '-c', 'domain-server', '--', 'sh', '-c', lookup('ansible.builtin.template',
+          lab_project_dir ~ '/templates/application-dns.sh.j2')] }}"
+        stdin: "{{ application_credentials.domain_admin_password }}"
+      vars:
+        application_dns_records:
+          - name: "{{ rancher_hostname }}"
+            address: "{{ rancher_load_balancer.stdout }}"
+            marker: ubuntu-lab:rancher:https
+      register: rancher_dns_result
+      changed_when: "'application-dns-created' in rancher_dns_result.stdout"
+      no_log: true
+
+    - name: Read the Rancher AD provider configuration
+      ansible.builtin.command:
+        argv: "{{ application_kubectl + ['get', 'authconfigs.management.cattle.io/activedirectory', '-o', 'json'] }}"
+      register: rancher_auth_before
+      until: rancher_auth_before.rc == 0
+      retries: 12
+      delay: 5
+      changed_when: false
+      no_log: true
+
+    - name: Record whether Rancher AD is already enabled
+      ansible.builtin.set_fact:
+        rancher_ad_enabled: "{{ (rancher_auth_before.stdout | from_json).get('enabled', false) | bool }}"
+
+    - name: Inspect Rancher's existing LDAP password Secret
+      ansible.builtin.command:
+        argv: "{{ application_kubectl + ['get', 'secret/activedirectoryconfig-serviceaccountpassword', '-n', 'cattle-global-data', '--ignore-not-found', '-o', 'json']
+          }}"
+      register: rancher_auth_secret_before
+      changed_when: false
+      no_log: true
+
+    - name: Refuse adopting or rotating Rancher's LDAP password
+      ansible.builtin.assert:
+        that:
+          - >-
+            (not rancher_ad_enabled and rancher_auth_secret_before.stdout | length == 0) or
+            (rancher_ad_enabled and rancher_auth_secret_before.stdout | length > 0 and
+             (rancher_auth_before.stdout | from_json).get('serviceAccountPassword') == 'cattle-global-data:activedirectoryconfig-serviceaccountpassword' and
+             (rancher_auth_secret_before.stdout | from_json).data.get('serviceaccountpassword') == application_credentials.rancher_ldap_password | b64encode)
+        fail_msg: Existing Rancher AD credentials differ or are not safely owned; use an explicit recovery procedure.
+      no_log: true
+
+    - name: Prepare a disposable directory identity only for initial Rancher AD setup
+      ansible.builtin.set_fact:
+        rancher_setup_user: "{{ 'ulabrn' ~ lookup('ansible.builtin.password', '/dev/null', length=10, chars=['ascii_lowercase', 'digits']) }}"
+        rancher_setup_password: "{{ 'A1z' ~ lookup('ansible.builtin.password', '/dev/null', length=44, chars=['ascii_letters', 'digits']) }}"
+      when: not rancher_ad_enabled
+      no_log: true
+
+    - name: Check that the disposable directory username is unused
+      ansible.builtin.command:
+        argv: "{{ application_kubectl + ['exec', '-n', dib_namespace, dib_primary_release ~ '-0', '-c', 'domain-server', '--', 'bash', '-c', 'set -euo pipefail; users=$(samba-tool
+          user list); if grep -Fxiq \"$1\" <<<\"$users\"; then echo present; else echo absent; fi', '--', rancher_setup_user] }}"
+      register: rancher_setup_user_before
+      changed_when: false
+      when: not rancher_ad_enabled
+
+    - name: Refuse reusing a pre-existing directory setup identity
+      ansible.builtin.assert:
+        that:
+          - rancher_setup_user_before.stdout == 'absent'
+      when: not rancher_ad_enabled
+
+    - name: Configure Rancher authentication with scoped temporary identities
+      block:
+        - name: Record the attempted disposable directory identity
+          ansible.builtin.set_fact:
+            rancher_setup_user_attempted: true
+          when: not rancher_ad_enabled
+
+        - name: Create the disposable unprivileged directory setup identity
+          ansible.builtin.command:
+            argv: "{{ application_kubectl + ['exec', '-i', '-n', dib_namespace, dib_primary_release ~ '-0', '-c', 'domain-server', '--', 'bash', '-c', 'set -euo pipefail;
+              IFS= read -r password; printf \"%s\\n%s\\n\" \"$password\" \"$password\" | samba-tool user create \"$1\" --use-username-as-cn --description=\"$2\"',
+              '--', rancher_setup_user, 'Ubuntu-Lab Rancher setup ' ~ rancher_setup_user] }}"
+            stdin: "{{ rancher_setup_password }}"
+          when: not rancher_ad_enabled
+          no_log: true
+
+        - name: Configure verified AD, login-only defaults and the Domain Admins role
+          ansible.builtin.command:
+            argv:
+              - "{{ ansible_playbook_python }}"
+              - "{{ lab_project_dir }}/scripts/configure_rancher_auth.py"
+            stdin: >-
+              {{ {'hostname': rancher_hostname,
+                  'address': rancher_load_balancer.stdout,
+                  'ca_file': lab_project_dir ~ '/inventory/pki/root-ca.pem',
+                  'intermediate_ca_file': lab_project_dir ~ '/inventory/pki/workload-intermediate-ca.pem',
+                  'directory_servers': [dib_primary_ip, dib_secondary_ip],
+                  'domain_dn': application_domain_dn,
+                  'netbios_domain': dib_netbios_name,
+                  'admin_password': application_credentials.rancher_admin_password,
+                  'directory_password': application_credentials.rancher_ldap_password,
+                  'setup_directory_user': rancher_setup_user | default(''),
+                  'setup_directory_password': rancher_setup_password | default('')} | to_json }}
+          delegate_to: localhost
+          become: false
+          register: rancher_auth_result
+          changed_when: rancher_auth_result.rc == 0 and rancher_auth_result.stdout == 'changed'
+          failed_when: false
+          no_log: true
+
+        - name: Report a sanitized Rancher authentication failure
+          ansible.builtin.debug:
+            msg: >-
+              Rancher authentication configuration failed (exit {{ rancher_auth_result.rc }}).
+              Check verified HTTPS/LDAPS connectivity and controller logs; credentials were not rotated.
+          when: rancher_auth_result.rc != 0
+
+        - name: Require Rancher authentication configuration to succeed
+          ansible.builtin.assert:
+            that:
+              - rancher_auth_result.rc == 0
+            fail_msg: Rancher authentication configuration failed; inspect the sanitized error above.
+
+      always:
+        - name: Remove only the marked disposable directory setup identity
+          ansible.builtin.command:
+            argv: "{{ application_kubectl + ['exec', '-n', dib_namespace, dib_primary_release ~ '-0', '-c', 'domain-server', '--', 'bash', '-c', 'set -euo pipefail;
+              users=$(samba-tool user list); if grep -Fxiq \"$1\" <<<\"$users\"; then details=$(samba-tool user show \"$1\" --attributes=description); grep -Fxq \"\
+              description: $2\" <<<\"$details\"; samba-tool user delete \"$1\"; echo deleted; else echo absent; fi', '--', rancher_setup_user, 'Ubuntu-Lab Rancher
+              setup ' ~ rancher_setup_user] }}"
+          register: rancher_setup_user_cleanup
+          changed_when: "'deleted' in rancher_setup_user_cleanup.stdout"
+          failed_when: false
+          when: rancher_setup_user_attempted | default(false)
+
+        - name: Require safe cleanup of the disposable directory identity
+          ansible.builtin.assert:
+            that:
+              - rancher_setup_user_cleanup.rc == 0
+            fail_msg: The temporary Rancher directory identity could not be removed safely.
+          when: rancher_setup_user_attempted | default(false)
+
+    - name: Verify the Rancher-managed LDAP Secret after configuration
+      ansible.builtin.command:
+        argv: "{{ application_kubectl + ['get', 'secret/activedirectoryconfig-serviceaccountpassword', '-n', 'cattle-global-data', '-o', 'json'] }}"
+      register: rancher_auth_secret_after
+      changed_when: false
+      no_log: true
+
+    - name: Require the Rancher-managed LDAP password to match the Vault
+      ansible.builtin.assert:
+        that:
+          - (rancher_auth_secret_after.stdout | from_json).data.get('serviceaccountpassword') == application_credentials.rancher_ldap_password | b64encode
+        fail_msg: Rancher's LDAP password Secret differs from the Vault.
+      no_log: true
+
+    - name: Read the local recovery administrator metadata
+      ansible.builtin.command:
+        argv: "{{ application_kubectl + ['get', 'users.management.cattle.io', '-l', 'authz.management.cattle.io/bootstrapping=admin-user', '-o', 'json'] }}"
+      register: rancher_local_admin
+      changed_when: false
+      no_log: true
+
+    - name: Require the local recovery administrator to remain separate from AD
+      ansible.builtin.assert:
+        that:
+          - (rancher_local_admin.stdout | from_json)['items'] | length == 1
+          - >-
+            (rancher_local_admin.stdout | from_json)['items'][0].get('principalIds', [])
+            | select('search', '^activedirectory_user://') | list | length == 0
+        fail_msg: Rancher's local recovery administrator is linked to an AD principal; review it before proceeding.
+      no_log: true

@@ -1,0 +1,26 @@
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: ubuntu-lab-prometheus-longhorn
+  namespace: longhorn-system
+  labels:
+    app.kubernetes.io/managed-by: ubuntu-lab
+spec:
+  podSelector:
+    matchLabels:
+      app: longhorn-manager
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: prometheus
+              operator.prometheus.io/name: monitoring-kube-prometheus-prometheus
+      ports:
+        - protocol: TCP
+          # Longhorn serves its management API on the same port as /metrics.
+          port: 9500

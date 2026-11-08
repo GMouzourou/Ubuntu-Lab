@@ -1,0 +1,36 @@
+---
+- name: Read the existing controller release - {{ controller.role }}
+  ansible.builtin.command:
+    argv: "{{ dib_helm + ['list', '--all', '-n', dib_namespace, '--filter', '^' ~ controller.release ~ '$', '-o', 'json'] }}"
+  register: dib_controller_release
+  changed_when: false
+
+- name: Read any retained domain controller volume - {{ controller.role }}
+  ansible.builtin.command:
+    argv: "{{ dib_kubectl + ['get', 'pvc/data-' ~ controller.release ~ '-0', '-n', dib_namespace, '--ignore-not-found', '-o', 'name'] }}"
+  register: dib_controller_claim
+  changed_when: false
+
+- name: Refuse starting a new release on a retained controller volume - {{ controller.role }}
+  ansible.builtin.assert:
+    that:
+      - dib_controller_release.stdout | from_json | length > 0 or dib_controller_claim.stdout | length == 0
+    fail_msg: >-
+      {{ dib_controller_claim.stdout }} exists without its Helm release. Reusing a domain controller volume can
+      roll back the directory or repeat a failed join. Inspect it, then remove it with playbooks/99-teardown-domain-in-a-box.yml.
+
+- name: Install the pinned controller - {{ controller.role }}
+  ansible.builtin.include_tasks: install-pinned-chart.yml
+  vars:
+    chart_name: domain-in-a-box
+    chart_release_name: "{{ controller.release }}"
+    chart_namespace: "{{ dib_namespace }}"
+    chart_version: "{{ dib_version }}"
+    chart_url: "{{ dib_chart_url }}"
+    chart_sha256: "{{ dib_chart_sha256 }}"
+    chart_values: "{{ dib_common_values | combine(lookup('ansible.builtin.vars', 'dib_' ~ controller.role ~ '_values'), recursive=True) }}"
+
+- name: Require the controller rollout - {{ controller.role }}
+  ansible.builtin.command:
+    argv: "{{ dib_kubectl + ['rollout', 'status', 'statefulset/' ~ controller.release, '-n', dib_namespace, '--timeout=900s'] }}"
+  changed_when: false

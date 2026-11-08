@@ -1,0 +1,170 @@
+---
+- name: Validate Domain-In-A-Box replication, SYSVOL, DHCP HA and Stork
+  hosts: rke2_servers[0]
+  become: true
+  gather_facts: false
+  vars_files:
+    - ../vars/domain-in-a-box.yml
+  tasks:
+    - name: Require both controllers and Stork to be ready
+      ansible.builtin.command:
+        argv: "{{ dib_kubectl + ['rollout', 'status', item, '-n', dib_namespace, '--timeout=300s'] }}"
+      loop:
+        - statefulset/{{ dib_primary_release }}
+        - statefulset/{{ dib_secondary_release }}
+        - deployment/{{ dib_primary_release }}-stork-server
+      changed_when: false
+
+    - name: Require each controller on its pinned node
+      ansible.builtin.command:
+        argv: "{{ dib_kubectl + ['get', 'pod/' ~ item.release ~ '-0', '-n', dib_namespace, '-o', 'jsonpath={.spec.nodeName}'] }}"
+      loop: "{{ dib_controllers }}"
+      loop_control:
+        label: "{{ item.release }}"
+      register: dib_controller_nodes
+      changed_when: false
+      failed_when: dib_controller_nodes.stdout != item.node
+
+    - name: Require each controller to hold its configured LAN address
+      ansible.builtin.command:
+        argv: "{{ dib_kubectl + ['exec', '-n', dib_namespace, item.release ~ '-0', '--', 'ip', '-j', '-4', 'addr', 'show', 'dev', 'net1'] }}"
+      loop: "{{ dib_controllers }}"
+      loop_control:
+        label: "{{ item.release }}"
+      register: dib_controller_addresses
+      changed_when: false
+      failed_when: >-
+        dib_controller_addresses.rc != 0 or
+        (dib_controller_addresses.stdout | from_json)[0].addr_info
+        | selectattr('scope', 'equalto', 'global') | map(attribute='local') | list != [item.address]
+
+    - name: Require clean directory replication in both directions
+      ansible.builtin.command:
+        argv: "{{ dib_kubectl + ['exec', '-n', dib_namespace, item.release ~ '-0', '--', 'samba-tool', 'drs', 'showrepl', '--summary'] }}"
+      loop: "{{ dib_controllers }}"
+      loop_control:
+        label: "{{ item.release }}"
+      register: dib_replication
+      changed_when: false
+      failed_when: dib_replication.rc != 0 or '[ALL GOOD]' not in dib_replication.stdout
+
+    - name: Require consistent SYSVOL ACLs
+      ansible.builtin.command:
+        argv: "{{ dib_kubectl + ['exec', '-n', dib_namespace, item.release ~ '-0', '--', 'samba-tool', 'ntacl', 'sysvolcheck'] }}"
+      loop: "{{ dib_controllers }}"
+      loop_control:
+        label: "{{ item.release }}"
+      changed_when: false
+
+    - name: Read each controller's SYSVOL share mode
+      ansible.builtin.command:
+        argv: "{{ dib_kubectl + ['exec', '-n', dib_namespace, item.release ~ '-0', '--', 'testparm', '-s', '--section-name=sysvol', '--parameter-name=read only']
+          }}"
+      loop: "{{ dib_controllers }}"
+      loop_control:
+        label: "{{ item.release }}"
+      register: dib_sysvol_mode
+      changed_when: false
+
+    - name: Require a writable primary SYSVOL and a read-only secondary SYSVOL
+      ansible.builtin.assert:
+        that:
+          - dib_sysvol_mode.results[0].stdout | trim == 'No'
+          - dib_sysvol_mode.results[1].stdout | trim == 'Yes'
+
+    - name: Require DHCP to advertise the configured DNS servers
+      ansible.builtin.command:
+        argv: "{{ dib_kubectl + ['exec', '-n', dib_namespace, item.release ~ '-0', '--', 'python3', '-c', 'import json; config = json.load(open(\"/etc/kea/kea-dhcp4.conf\"\
+          )); print(json.dumps([address.strip() for option in config[\"Dhcp4\"][\"option-data\"] if option.get(\"code\") == 6 for address in option[\"data\"].split(\"\
+          ,\")]))'] }}"
+      loop: "{{ dib_controllers }}"
+      loop_control:
+        label: "{{ item.release }}"
+      register: dib_dhcp_dns
+      changed_when: false
+      failed_when: dib_dhcp_dns.rc != 0 or dib_dhcp_dns.stdout | from_json != expected_dns_servers
+      vars:
+        expected_dns_servers: >-
+          {{ dib_common_values.domain.get('dhcpDNSServers', '').split(',') | map('trim') | list
+             if dib_common_values.domain.get('dhcpDNSServers', '') else
+             ([item.address, dib_secondary_ip if item.release == dib_primary_release else dib_primary_ip]
+              if dib_version is version('0.6.0', '>=') and dib_common_values.dhcpHA.enabled | bool else [item.address]) }}
+      when: dib_dhcp_enabled | bool
+
+    - name: Wait for the primary to serve DHCP in hot-standby with the secondary on standby
+      ansible.builtin.command:
+        argv: "{{ dib_kubectl + ['exec', '-n', dib_namespace, item.release ~ '-0', '--', 'dib-network-core-ctl', 'dhcp-ha', 'status'] }}"
+      loop: "{{ dib_controllers }}"
+      loop_control:
+        label: "{{ item.release }}"
+      register: dib_dhcp_status
+      changed_when: false
+      # Peers report ready or syncing until both have exchanged state after a start.
+      until: >-
+        (dib_dhcp_status.stdout | from_json).state == 'hot-standby'
+        and (dib_dhcp_status.stdout | from_json).scopes == ([dib_primary_release] if item.release == dib_primary_release else [])
+      retries: 30
+      delay: 10
+      when: dib_dhcp_enabled | bool
+
+    - name: Show DHCP HA state
+      ansible.builtin.debug:
+        msg: "{{ dib_dhcp_status.results | map(attribute='stdout') | list }}"
+      when: dib_dhcp_enabled | bool
+
+    - name: Require the Stork Deployment to recreate rather than surge its fixed LAN address
+      ansible.builtin.command:
+        argv: "{{ dib_kubectl + ['get', 'deployment/' ~ dib_primary_release ~ '-stork-server', '-n', dib_namespace, '-o', 'jsonpath={.spec.strategy.type} {.spec.template.metadata.annotations.k8s\\\
+          .v1\\.cni\\.cncf\\.io/networks}'] }}"
+      register: dib_stork_strategy
+      changed_when: false
+      failed_when: >-
+        dib_stork_strategy.stdout.split(' ', 1)[0] != 'Recreate'
+        or (dib_stork_strategy.stdout.split(' ', 1)[1] | from_json | map(attribute='name') | list) != [dib_stork_network_name]
+
+- name: Validate LAN reachability through each node's host shim
+  hosts: rke2_servers
+  become: false
+  gather_facts: false
+  vars_files:
+    - ../vars/domain-in-a-box.yml
+  tasks:
+    - name: Require domain services on both controller LAN addresses
+      ansible.builtin.command:
+        argv: [nc, -z, -w, "5", "{{ item.0 }}", "{{ item.1 }}"]
+      loop: "{{ [dib_primary_ip, dib_secondary_ip] | product([53, 88, 389, 445, 636]) | list }}"
+      changed_when: false
+
+    - name: Require each controller to answer its own domain DNS records
+      ansible.builtin.command:
+        argv: [dig, +short, +time=3, +tries=2, "@{{ item }}", "_ldap._tcp.{{ lab_dns_suffix }}", SRV]
+      loop: "{{ [dib_primary_ip, dib_secondary_ip] }}"
+      register: dib_dns
+      changed_when: false
+      failed_when: dib_dns.rc != 0 or dib_dns.stdout | length == 0
+
+    - name: Require both DNS servers to resolve each controller to its current LAN address
+      ansible.builtin.command:
+        argv: [dig, +short, +time=3, +tries=2, "@{{ item.0 }}", "{{ item.1.release }}-0.{{ lab_dns_suffix }}", A]
+      loop: "{{ [dib_primary_ip, dib_secondary_ip] | product(dib_controllers) | list }}"
+      loop_control:
+        label: "{{ item.0 }} -> {{ item.1.release }}"
+      register: dib_controller_dns
+      changed_when: false
+      failed_when: dib_controller_dns.rc != 0 or dib_controller_dns.stdout.split() != [item.1.address]
+
+    - name: Read the node running the Stork server
+      ansible.builtin.command:
+        argv: "{{ dib_kubectl + ['get', 'pod', '-n', dib_namespace, '-l', 'app.kubernetes.io/component=stork-server', '-o', 'jsonpath={.items[*].spec.nodeName}']
+          }}"
+      become: true
+      delegate_to: "{{ groups['rke2_servers'][0] }}"
+      run_once: true
+      register: dib_stork_node
+      changed_when: false
+
+    - name: Require trusted Stork HTTPS on its LAN address from other nodes
+      ansible.builtin.command:
+        argv: [curl, -fsS, -o, /dev/null, --max-time, "10", "https://{{ dib_stork_ip }}/"]
+      when: inventory_hostname != dib_stork_node.stdout
+      changed_when: false

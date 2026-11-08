@@ -1,0 +1,33 @@
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: valkey-tls
+  namespace: valkey
+  labels:
+    app.kubernetes.io/managed-by: ubuntu-lab
+spec:
+  secretName: valkey-tls
+  dnsNames:
+    - valkey
+    - valkey.valkey
+    - valkey.valkey.svc
+    - valkey.valkey.svc.cluster.local
+    - localhost
+  ipAddresses:
+    - 127.0.0.1
+    - "::1"
+  issuerRef:
+    name: domain-ca-issuer
+    kind: ClusterIssuer
+    group: cert-manager.io
+  isCA: false
+  usages:
+    - digital signature
+    - key encipherment
+    - server auth
+  duration: 2160h
+  renewBefore: 360h
+  privateKey:
+    algorithm: RSA
+    size: 2048
+    rotationPolicy: Always

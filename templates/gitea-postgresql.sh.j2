@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+mode=${1:?Specify inspect or ensure}
+if [[ "$mode" != inspect && "$mode" != ensure ]]; then
+    echo "Unsupported database operation." >&2
+    exit 1
+fi
+
+psql_admin() {
+    PGPASSWORD="$POSTGRES_PASSWORD" psql -v ON_ERROR_STOP=1 -X -q \
+        -U "$POSTGRES_USER" -d postgres "$@"
+}
+
+role_count=$(psql_admin -tAc "SELECT count(*) FROM pg_roles WHERE rolname = 'gitea'")
+database_count=$(psql_admin -tAc "SELECT count(*) FROM pg_database WHERE datname = 'gitea'")
+changed=false
+
+if [[ "$role_count" == 0 && "$database_count" == 0 ]]; then
+    if [[ "$mode" == inspect ]]; then
+        echo absent
+        exit 0
+    fi
+    IFS= read -r GITEA_DATABASE_PASSWORD
+    [[ -n "$GITEA_DATABASE_PASSWORD" ]] || { echo "Missing database password." >&2; exit 1; }
+    export GITEA_DATABASE_PASSWORD
+    psql_admin <<'SQL'
+\getenv app_password GITEA_DATABASE_PASSWORD
+SET password_encryption = 'scram-sha-256';
+CREATE ROLE gitea LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD :'app_password';
+COMMENT ON ROLE gitea IS 'ubuntu-lab:gitea';
+SQL
+    psql_admin -c 'CREATE DATABASE gitea OWNER gitea'
+    psql_admin -c "COMMENT ON DATABASE gitea IS 'ubuntu-lab:gitea'"
+    changed=true
+elif [[ "$role_count" != 1 || "$database_count" != 1 ]]; then
+    echo "The Gitea role and database must be restored or reconciled together." >&2
+    exit 1
+fi
+
+safe_role=$(psql_admin -tAc "
+    SELECT count(*) FROM pg_roles r
+    WHERE r.rolname = 'gitea' AND r.rolcanlogin
+      AND NOT r.rolsuper AND NOT r.rolcreatedb AND NOT r.rolcreaterole
+      AND NOT r.rolreplication AND NOT r.rolbypassrls
+      AND shobj_description(r.oid, 'pg_authid') = 'ubuntu-lab:gitea'
+      AND NOT EXISTS (SELECT 1 FROM pg_auth_members m WHERE m.member = r.oid OR m.roleid = r.oid)")
+safe_database=$(psql_admin -tAc "
+    SELECT count(*) FROM pg_database d JOIN pg_roles r ON r.oid = d.datdba
+    WHERE d.datname = 'gitea' AND r.rolname = 'gitea' AND d.datallowconn
+      AND shobj_description(d.oid, 'pg_database') = 'ubuntu-lab:gitea'")
+if [[ "$safe_role" != 1 || "$safe_database" != 1 ]]; then
+    echo "The existing Gitea database or role is not the expected lab-owned resource." >&2
+    exit 1
+fi
+
+if [[ "$mode" == inspect ]]; then
+    echo present
+    exit 0
+fi
+
+if [[ "$changed" != true ]]; then
+    IFS= read -r GITEA_DATABASE_PASSWORD
+    [[ -n "$GITEA_DATABASE_PASSWORD" ]] || { echo "Missing database password." >&2; exit 1; }
+fi
+PGPASSWORD="$GITEA_DATABASE_PASSWORD" psql -v ON_ERROR_STOP=1 -X -q \
+    -U gitea -d gitea -c 'SELECT 1' >/dev/null
+unset GITEA_DATABASE_PASSWORD
+if [[ "$changed" == true ]]; then
+    echo changed
+else
+    echo unchanged
+fi

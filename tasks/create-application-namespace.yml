@@ -1,0 +1,15 @@
+---
+- name: Require the namespace ownership check to match this creation request
+  ansible.builtin.assert:
+    that:
+      - application_existing_namespace.cmd == application_kubectl + ['get', 'namespace/' ~ application_namespace, '--ignore-not-found', '-o', 'json']
+
+- name: Create the checked project-owned application namespace only when absent
+  ansible.builtin.command:
+    argv: "{{ application_kubectl + ['create', '-f', '-'] }}"
+    stdin: >-
+      {{ {'apiVersion': 'v1', 'kind': 'Namespace',
+          'metadata': {'name': application_namespace,
+                       'labels': {'app.kubernetes.io/managed-by': 'ubuntu-lab'}}} | to_json }}
+  when: application_existing_namespace.stdout | length == 0
+  changed_when: true

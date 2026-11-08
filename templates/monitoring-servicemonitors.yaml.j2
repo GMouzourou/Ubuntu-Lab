@@ -1,0 +1,90 @@
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: ubuntu-lab-domain-controllers
+  namespace: monitoring
+  labels:
+    app.kubernetes.io/managed-by: ubuntu-lab
+    release: monitoring
+spec:
+  namespaceSelector:
+    matchNames:
+      - "{{ dib_namespace }}"
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: domain-in-a-box
+    matchExpressions:
+      - key: app.kubernetes.io/instance
+        operator: In
+        values:
+          - "{{ dib_primary_release }}"
+          - "{{ dib_secondary_release }}"
+  endpoints:
+    - port: bind-metrics
+    - port: kea-metrics
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: ubuntu-lab-longhorn
+  namespace: monitoring
+  labels:
+    app.kubernetes.io/managed-by: ubuntu-lab
+    release: monitoring
+spec:
+  namespaceSelector:
+    matchNames:
+      - longhorn-system
+  selector:
+    matchLabels:
+      app: longhorn-manager
+  endpoints:
+    - port: manager
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: ubuntu-lab-cert-manager
+  namespace: monitoring
+  labels:
+    app.kubernetes.io/managed-by: ubuntu-lab
+    release: monitoring
+spec:
+  namespaceSelector:
+    matchNames:
+      - cert-manager
+  selector:
+    matchLabels:
+      app.kubernetes.io/component: controller
+      app.kubernetes.io/instance: cert-manager
+      app.kubernetes.io/name: cert-manager
+  endpoints:
+    - port: http-metrics
+      honorLabels: true
+---
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: ubuntu-lab-certificate-health
+  namespace: monitoring
+  labels:
+    app.kubernetes.io/managed-by: ubuntu-lab
+    release: monitoring
+spec:
+  groups:
+    - name: ubuntu-lab-certificates
+      rules:
+        - alert: UbuntuLabCertificateNotReady
+          expr: max by (namespace, name) (certmanager_certificate_ready_status{condition="True"}) == 0
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: '{% raw %}Certificate {{ $labels.namespace }}/{{ $labels.name }} is not ready{% endraw %}'
+        - alert: UbuntuLabCertificateExpiring
+          expr: max by (namespace, name) (certmanager_certificate_expiration_timestamp_seconds) - time() < 14 * 24 * 60 * 60
+          for: 15m
+          labels:
+            severity: warning
+          annotations:
+            summary: '{% raw %}Certificate {{ $labels.namespace }}/{{ $labels.name }} expires in less than 14 days{% endraw %}'

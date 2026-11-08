@@ -1,0 +1,82 @@
+---
+- name: Load the relevant encrypted Vault section without displaying credentials
+  block:
+    - name: Check for the consolidated Vault on the control machine
+      ansible.builtin.stat:
+        path: "{{ lab_vault_file }}"
+      delegate_to: localhost
+      become: false
+      register: lab_consolidated_vault
+
+    - name: Read the consolidated Vault header without displaying it
+      ansible.builtin.slurp:
+        src: "{{ lab_vault_file }}"
+      delegate_to: localhost
+      become: false
+      register: lab_vault_envelope
+      when: lab_consolidated_vault.stat.exists
+      no_log: true
+
+    - name: Refuse a plaintext consolidated Vault
+      ansible.builtin.assert:
+        that:
+          - lab_vault_envelope.content | b64decode | lab_vault_encrypted
+      when: lab_consolidated_vault.stat.exists
+      no_log: true
+
+    - name: Load the consolidated Vault into memory
+      ansible.builtin.include_vars:
+        file: "{{ lab_vault_file }}"
+        name: lab_vault_contents
+      when: lab_consolidated_vault.stat.exists
+      no_log: true
+
+    - name: Check the legacy Vault only when its section has not been migrated
+      ansible.builtin.stat:
+        path: "{{ lab_vault_legacy_file }}"
+      delegate_to: localhost
+      become: false
+      register: lab_legacy_vault
+      when: not lab_consolidated_vault.stat.exists or lab_vault_section not in lab_vault_contents
+      no_log: true
+
+    - name: Read the legacy Vault header without displaying it
+      ansible.builtin.slurp:
+        src: "{{ lab_vault_legacy_file }}"
+      delegate_to: localhost
+      become: false
+      register: lab_legacy_vault_envelope
+      when: lab_legacy_vault.stat.exists | default(false)
+      no_log: true
+
+    - name: Refuse a plaintext legacy Vault
+      ansible.builtin.assert:
+        that:
+          - lab_legacy_vault_envelope.content | b64decode | lab_vault_encrypted
+      when: lab_legacy_vault.stat.exists | default(false)
+      no_log: true
+
+    - name: Load the legacy Vault section into memory
+      ansible.builtin.include_vars:
+        file: "{{ lab_vault_legacy_file }}"
+        name: lab_legacy_vault_contents
+      when: lab_legacy_vault.stat.exists | default(false)
+      no_log: true
+
+    - name: Select the migrated section or its legacy values
+      ansible.builtin.set_fact:
+        "{{ lab_vault_target }}": >-
+          {{ lab_vault_contents[lab_vault_section]
+             if lab_consolidated_vault.stat.exists and lab_vault_section in lab_vault_contents
+             else (lab_legacy_vault_contents if lab_legacy_vault.stat.exists | default(false) else {}) }}
+      no_log: true
+
+    - name: Require a mapping for the selected Vault section
+      ansible.builtin.assert:
+        that:
+          - lookup('ansible.builtin.vars', lab_vault_target) is mapping
+      no_log: true
+  rescue:
+    - name: Report the Vault failure without displaying secret material
+      ansible.builtin.fail:
+        msg: "Cannot load encrypted Vault section '{{ lab_vault_section }}'. Check encryption, access, schema and the Vault password. No credentials were changed."

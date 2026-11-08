@@ -1,0 +1,189 @@
+---
+- name: Prepare Ubuntu hosts for RKE2 and Longhorn V2
+  hosts: rke2_servers
+  become: true
+  gather_facts: true
+  tasks:
+    - name: Assert supported Ubuntu and Longhorn V2 hardware
+      ansible.builtin.assert:
+        that:
+          - ansible_facts["distribution"] == "Ubuntu"
+          - ansible_facts["distribution_version"] == "26.04"
+          - ansible_facts["architecture"] == "x86_64"
+          - "'GenuineIntel' in ansible_facts['processor']"
+          - ansible_facts["kernel"] is version("6.7", ">=")
+          - longhorn_v2_hugepages_2m * 2 < ansible_facts["memtotal_mb"]
+        fail_msg: This playbook expects Ubuntu 26.04, Intel x86_64 with SSE4.2, kernel 6.7+, and a safe hugepage reservation.
+
+    - name: Check CPU SSE4.2 support
+      ansible.builtin.command:
+        argv:
+          - grep
+          - -m1
+          - -E
+          - (^|[[:space:]])sse4_2([[:space:]]|$)
+          - /proc/cpuinfo
+      register: sse42_check
+      changed_when: false
+      failed_when: sse42_check.rc != 0
+
+    - name: Install RKE2 and Longhorn host prerequisites
+      ansible.builtin.apt:
+        name:
+          - curl
+          - cryptsetup
+          - dmsetup
+          - grub2-common
+          - iproute2
+          - nfs-common
+          - open-iscsi
+          - util-linux
+        state: present
+        update_cache: true
+
+    - name: Enable the iSCSI daemon required by Longhorn
+      ansible.builtin.systemd_service:
+        name: iscsid.service
+        enabled: true
+        state: started
+
+    - name: Persist required kernel modules
+      ansible.builtin.copy:
+        dest: /etc/modules-load.d/ubuntu-lab-rke2.conf
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          br_netfilter
+          overlay
+          dm_crypt
+          nfs
+          vfio_pci
+          uio_pci_generic
+          nvme-tcp
+
+    - name: Verify required modules are available
+      ansible.builtin.command:
+        argv:
+          - modprobe
+          - --dry-run
+          - "{{ item }}"
+      loop:
+        - br_netfilter
+        - overlay
+        - dm_crypt
+        - nfs
+        - vfio_pci
+        - uio_pci_generic
+        - nvme-tcp
+      changed_when: false
+
+    - name: Check required module load state
+      ansible.builtin.stat:
+        path: "/sys/module/{{ item | replace('-', '_') }}"
+      loop:
+        - br_netfilter
+        - overlay
+        - dm_crypt
+        - nfs
+        - vfio_pci
+        - uio_pci_generic
+        - nvme-tcp
+      register: rke2_module_states
+
+    - name: Load required kernel modules
+      ansible.builtin.command:
+        argv:
+          - modprobe
+          - "{{ item.item }}"
+      loop: "{{ rke2_module_states.results }}"
+      when: not item.stat.exists
+      changed_when: true
+
+    - name: Configure required kernel sysctls
+      ansible.builtin.template:
+        src: "{{ lab_project_dir }}/templates/90-ubuntu-lab-rke2.conf.j2"
+        dest: /etc/sysctl.d/90-ubuntu-lab-rke2.conf
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Apply required kernel sysctls
+      ansible.builtin.command:
+        argv:
+          - sysctl
+          - --system
+      changed_when: false
+
+    - name: Disable active swap
+      ansible.builtin.command:
+        argv:
+          - swapoff
+          - --all
+      when: ansible_facts["swaptotal_mb"] | int > 0
+      changed_when: true
+
+    - name: Keep swap disabled after reboot
+      ansible.builtin.lineinfile:
+        path: /etc/fstab
+        regexp: "^\\s*[^#].*\\s+swap\\s+"
+        state: absent
+        backup: true
+
+    - name: Configure Longhorn V2 hugepages and Intel IOMMU
+      ansible.builtin.template:
+        src: "{{ lab_project_dir }}/templates/grub-lab-rke2.cfg.j2"
+        dest: /etc/default/grub.d/90-ubuntu-lab-rke2.cfg
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Regenerate GRUB configuration
+      ansible.builtin.command:
+        argv:
+          - update-grub
+      changed_when: false
+
+    - name: Install the macvlan setup script
+      ansible.builtin.template:
+        src: "{{ lab_project_dir }}/templates/configure-macvlan-host.sh.j2"
+        dest: /usr/local/sbin/configure-macvlan-host
+        owner: root
+        group: root
+        mode: "0750"
+      notify: Restart macvlan-host
+
+    - name: Install the macvlan systemd unit
+      ansible.builtin.template:
+        src: "{{ lab_project_dir }}/templates/macvlan-host.service.j2"
+        dest: /etc/systemd/system/macvlan-host.service
+        owner: root
+        group: root
+        mode: "0644"
+      notify:
+        - Reload systemd
+        - Restart macvlan-host
+
+    - name: Enable the macvlan shim service
+      ansible.builtin.systemd_service:
+        name: macvlan-host.service
+        daemon_reload: true
+        enabled: true
+        state: started
+
+    - name: Apply host preparation handlers
+      ansible.builtin.meta: flush_handlers
+
+    - name: Report required reboot
+      ansible.builtin.debug:
+        msg: Reboot required before Longhorn V2 hugepages and Intel IOMMU settings take effect; this playbook does not reboot hosts or touch disks.
+
+  handlers:
+    - name: Reload systemd
+      ansible.builtin.systemd_service:
+        daemon_reload: true
+
+    - name: Restart macvlan-host
+      ansible.builtin.systemd_service:
+        name: macvlan-host.service
+        state: restarted

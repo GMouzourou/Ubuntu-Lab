@@ -1,0 +1,43 @@
+{% for node in groups['rke2_servers'] %}
+---
+apiVersion: k8s.cni.cncf.io/v1
+kind: NetworkAttachmentDefinition
+metadata:
+  name: macvlan-{{ node }}
+  namespace: {{ multus_test_namespace }}
+spec:
+  config: >-
+    {"cniVersion":"0.3.1","type":"macvlan","master":"{{ hostvars[node].lan_interface }}","mode":"bridge","ipam":{}}
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: link-{{ node }}
+  namespace: {{ multus_test_namespace }}
+  annotations:
+    k8s.v1.cni.cncf.io/networks: '[{"name":"macvlan-{{ node }}","interface":"net1"}]'
+spec:
+  nodeName: {{ node }}
+  automountServiceAccountToken: false
+  restartPolicy: Never
+  containers:
+    - name: diagnostic
+      image: {{ multus_test_image }}
+      command: ["sh", "-c", "sleep 600"]
+      securityContext:
+        allowPrivilegeEscalation: false
+        capabilities:
+          drop: ["ALL"]
+        readOnlyRootFilesystem: true
+        runAsNonRoot: true
+        runAsUser: 65534
+        seccompProfile:
+          type: RuntimeDefault
+      resources:
+        requests:
+          cpu: 10m
+          memory: 8Mi
+        limits:
+          cpu: 100m
+          memory: 32Mi
+{% endfor %}

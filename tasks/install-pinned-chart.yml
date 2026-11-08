@@ -1,0 +1,114 @@
+---
+- name: Create protected chart storage
+  ansible.builtin.file:
+    path: /var/lib/ubuntu-lab/charts
+    state: directory
+    owner: root
+    group: root
+    mode: "0700"
+
+- name: Download the checksum-pinned chart
+  ansible.builtin.get_url:
+    url: "{{ chart_url }}"
+    dest: "/var/lib/ubuntu-lab/charts/{{ chart_name }}-{{ chart_version }}.tgz"
+    checksum: "sha256:{{ chart_sha256 }}"
+    mode: "0600"
+
+- name: Write a scoped chart post-renderer when configured
+  ansible.builtin.template:
+    src: "{{ chart_post_renderer_template }}"
+    dest: "{{ chart_post_renderer }}"
+    owner: root
+    group: root
+    mode: "0700"
+  when: chart_post_renderer_template is defined
+
+- name: Read existing release metadata
+  ansible.builtin.command:
+    argv:
+      - /usr/local/bin/helm
+      - --kubeconfig=/etc/rancher/rke2/rke2.yaml
+      - list
+      - --all
+      - --namespace
+      - "{{ chart_namespace }}"
+      - --filter
+      - "^{{ chart_release_name | default(chart_name) }}$"
+      - --output=json
+  register: chart_releases
+  changed_when: false
+
+- name: Refuse implicit version changes or unresolved failed releases
+  ansible.builtin.assert:
+    that:
+      - release.chart == chart_name ~ '-' ~ chart_version
+      - release.status == 'deployed' or (release.status == 'failed' and (chart_recovery_approved | default(false) | bool))
+    fail_msg: Resolve the existing chart version or failed release explicitly before proceeding.
+  vars:
+    release: "{{ (chart_releases.stdout | from_json)[0] }}"
+  when: chart_releases.stdout | from_json | length > 0
+
+- name: Read existing non-secret infrastructure values
+  ansible.builtin.command:
+    argv:
+      - /usr/local/bin/helm
+      - --kubeconfig=/etc/rancher/rke2/rke2.yaml
+      - get
+      - values
+      - "{{ chart_release_name | default(chart_name) }}"
+      - --namespace
+      - "{{ chart_namespace }}"
+      - --output=json
+  register: chart_existing_values
+  changed_when: false
+  when: chart_releases.stdout | from_json | length > 0
+
+- name: Require unchanged values before recovering a failed chart release
+  ansible.builtin.assert:
+    that:
+      - chart_existing_values.rc == 0
+      - chart_existing_values.stdout | from_json == chart_values
+    fail_msg: The failed release values could not be read or differ from the requested values; refusing recovery.
+  vars:
+    release: "{{ (chart_releases.stdout | from_json)[0] }}"
+  when:
+    - chart_recovery_approved | default(false) | bool
+    - chart_releases.stdout | from_json | length > 0
+    - release.status == 'failed'
+
+- name: Write declarative infrastructure chart values
+  ansible.builtin.copy:
+    content: "{{ chart_values | to_nice_yaml }}"
+    dest: "/var/lib/ubuntu-lab/charts/{{ chart_release_name | default(chart_name) }}-values.yaml"
+    owner: root
+    group: root
+    mode: "0600"
+
+- name: Lint the pinned chart with its deployment values
+  ansible.builtin.command:
+    argv:
+      - /usr/local/bin/helm
+      - lint
+      - "/var/lib/ubuntu-lab/charts/{{ chart_name }}-{{ chart_version }}.tgz"
+      - --strict
+      - --kube-version
+      - "{{ rke2_version.split('+')[0] }}"
+      - --values
+      - "/var/lib/ubuntu-lab/charts/{{ chart_release_name | default(chart_name) }}-values.yaml"
+  changed_when: false
+
+- name: Apply the pinned release when absent, changed, or recovering an approved failure
+  ansible.builtin.command:
+    argv: >-
+      {{ ['/usr/local/bin/helm', '--kubeconfig=/etc/rancher/rke2/rke2.yaml',
+          'upgrade', '--install', chart_release_name | default(chart_name),
+          '/var/lib/ubuntu-lab/charts/' ~ chart_name ~ '-' ~ chart_version ~ '.tgz',
+          '--namespace', chart_namespace, '--create-namespace', '--values',
+          '/var/lib/ubuntu-lab/charts/' ~ (chart_release_name | default(chart_name)) ~ '-values.yaml',
+          '--wait', '--timeout=15m']
+         + (['--post-renderer', chart_post_renderer] if chart_post_renderer is defined else []) }}
+  when: >-
+    chart_releases.stdout | from_json | length == 0 or
+    chart_existing_values.stdout | from_json != chart_values or
+    (chart_releases.stdout | from_json)[0].status != 'deployed'
+  changed_when: true

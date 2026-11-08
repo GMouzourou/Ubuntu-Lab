@@ -1,0 +1,21 @@
+---
+- name: Validate lab inventory on the control machine
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  tasks:
+    - name: Check the shared project resource directory
+      ansible.builtin.assert:
+        that:
+          - (lab_project_dir ~ '/templates/rke2-config.yaml.j2') is file
+          - (lab_project_dir ~ '/scripts/inspect_node.py') is file
+        fail_msg: Run from the repository with an inventory in inventory/ and the project ansible.cfg.
+
+    - name: Check declared network and hardware inputs
+      ansible.builtin.assert:
+        that:
+          - inventory_errors | length == 0
+        fail_msg: "{{ inventory_errors | join('; ') }}"
+        success_msg: Inventory inputs are internally consistent; live hosts and disks have not been checked.
+      vars:
+        inventory_errors: "{{ groups.get('rke2_servers', []) | map('extract', hostvars) | list | lab_inventory_errors(hostvars['localhost']) }}"

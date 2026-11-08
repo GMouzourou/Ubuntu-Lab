@@ -1,0 +1,33 @@
+---
+all:
+  vars:
+    lab_subnet: 192.168.2.0/24
+    lab_gateway: 192.168.2.254
+    lab_dns_suffix: domain.home.arpa
+    rke2_api_vip: 192.168.2.7
+    dib_primary_ip: 192.168.2.8
+    dib_secondary_ip: 192.168.2.9
+    dib_stork_ip: 192.168.2.10
+    metallb_start: 192.168.2.50
+    metallb_end: 192.168.2.99
+    dhcp_start: 192.168.2.100
+    dhcp_end: 192.168.2.199
+  children:
+    rke2_servers:
+      hosts:
+        node1:
+          ansible_host: 192.168.2.1
+          lan_interface: REPLACE_WITH_NIC_NAME
+          macvlan_shim_ip: 192.168.2.2
+          longhorn_nvme_id: /dev/disk/by-id/REPLACE_WITH_NVME_ID
+
+        node2:
+          ansible_host: 192.168.2.3
+          lan_interface: REPLACE_WITH_NIC_NAME
+          macvlan_shim_ip: 192.168.2.4
+          longhorn_nvme_id: /dev/disk/by-id/REPLACE_WITH_NVME_ID
+        node3:
+          ansible_host: 192.168.2.5
+          lan_interface: REPLACE_WITH_NIC_NAME
+          macvlan_shim_ip: 192.168.2.6
+          longhorn_nvme_id: /dev/disk/by-id/REPLACE_WITH_NVME_ID

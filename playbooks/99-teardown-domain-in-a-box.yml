@@ -1,0 +1,60 @@
+---
+# Destroys the lab domain: directory data, SYSVOL keys, certificates and the
+# Stork database. Clients joined to this domain must be rejoined afterwards.
+- name: Remove the Domain-In-A-Box lab deployment and its data
+  hosts: rke2_servers[0]
+  become: true
+  gather_facts: false
+  vars_files:
+    - ../vars/domain-in-a-box.yml
+  tasks:
+    - name: Require explicit confirmation naming the realm being destroyed
+      ansible.builtin.assert:
+        that:
+          - dib_teardown_confirm | default('') == dib_realm
+        fail_msg: Run with -e dib_teardown_confirm={{ dib_realm }} to destroy this domain and its data.
+
+    - name: Read the Domain-In-A-Box namespace
+      ansible.builtin.command:
+        argv: "{{ dib_kubectl + ['get', 'namespace/' ~ dib_namespace, '--ignore-not-found', '-o', 'json'] }}"
+      register: dib_teardown_namespace
+      changed_when: false
+
+    - name: Refuse removing a namespace this lab did not create
+      ansible.builtin.assert:
+        that:
+          - (dib_teardown_namespace.stdout | from_json).metadata.get('labels', {}).get('app.kubernetes.io/managed-by') == 'ubuntu-lab'
+      when: dib_teardown_namespace.stdout | length > 0
+
+    - name: Uninstall the secondary before the primary
+      ansible.builtin.command:
+        argv: "{{ dib_helm + ['uninstall', item, '-n', dib_namespace, '--ignore-not-found', '--wait', '--timeout=10m'] }}"
+      loop:
+        - "{{ dib_secondary_release }}"
+        - "{{ dib_primary_release }}"
+      register: dib_uninstall
+      changed_when: "'uninstalled' in dib_uninstall.stdout"
+      when: dib_teardown_namespace.stdout | length > 0
+
+    - name: Delete the namespace with its volumes, keys, credentials and certificates
+      ansible.builtin.command:
+        argv: "{{ dib_kubectl + ['delete', 'namespace/' ~ dib_namespace, '--wait=true', '--timeout=600s'] }}"
+      when: dib_teardown_namespace.stdout | length > 0
+      changed_when: true
+
+    - name: Remove cached release values
+      ansible.builtin.file:
+        path: /var/lib/ubuntu-lab/charts/{{ item }}-values.yaml
+        state: absent
+      loop:
+        - "{{ dib_primary_release }}"
+        - "{{ dib_secondary_release }}"
+
+    - name: Drop the Stork database so a new domain starts with empty monitoring state
+      ansible.builtin.command:
+        argv: "{{ dib_kubectl + ['exec', '-i', '-n', 'postgres', 'statefulset/postgres', '-c', 'postgresql', '--', 'bash', '-s'] }}"
+        stdin: "{{ lookup('ansible.builtin.template', lab_project_dir ~ '/templates/dib-stork-database.sh.j2') }}"
+      vars:
+        dib_reset_stork_database: true
+      register: dib_stork_reset
+      changed_when: "'changed' in dib_stork_reset.stdout"

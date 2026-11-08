@@ -1,0 +1,30 @@
+---
+- name: Install the separate application DNS bridge and official ExternalDNS controller
+  hosts: rke2_servers[0]
+  become: true
+  gather_facts: false
+  vars_files:
+    - ../vars/domain-in-a-box.yml
+    - ../vars/external-dns.yml
+  tasks:
+    - name: Require a checksum-pinned chart before deploying
+      ansible.builtin.assert:
+        that:
+          - external_dns_chart_sha256 is match('^[0-9a-f]{64}$')
+        fail_msg: Supply the verified published or explicitly approved development chart SHA-256.
+
+    - name: Require previously prepared credentials and trust
+      ansible.builtin.command:
+        argv: "{{ dib_kubectl + ['get', '-n', external_dns_namespace, 'secret/dns-credentials', 'secret/dns-trust', '-o', 'name'] }}"
+      changed_when: false
+
+    - name: Install the checksum-pinned bridge without restarting controllers
+      ansible.builtin.include_tasks: ../tasks/install-pinned-chart.yml
+      vars:
+        chart_name: domain-in-a-box-external-dns-bridge
+        chart_release_name: "{{ external_dns_release }}"
+        chart_namespace: "{{ external_dns_namespace }}"
+        chart_version: "{{ external_dns_version }}"
+        chart_url: "{{ external_dns_chart_url }}"
+        chart_sha256: "{{ external_dns_chart_sha256 }}"
+        chart_values: "{{ external_dns_values }}"

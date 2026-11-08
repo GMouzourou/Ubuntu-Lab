@@ -1,0 +1,102 @@
+#!/bin/sh
+set -eu
+
+IFS= read -r admin_password
+domain={{ lab_dns_suffix | quote }}
+primary={{ dib_primary_ip | quote }}
+secondary={{ dib_secondary_ip | quote }}
+
+query() {
+    response=$(dig +time=3 +tries=1 +noall +comments @"$1" "$2" "$3") || return 1
+    status=$(printf '%s\n' "$response" | sed -n 's/.*status: \([A-Z]*\),.*/\1/p')
+    case "$status" in
+        NOERROR|NXDOMAIN) ;;
+        *) echo "DNS query for $2 on $1 failed: $status" >&2; return 1 ;;
+    esac
+    dig +short +time=3 +tries=1 @"$1" "$2" "$3"
+}
+
+record_state() {
+    server=$1
+    name=$2
+    address=$3
+    marker=$4
+    a=$(query "$server" "$name" A) || return 1
+    txt=$(query "$server" "$name" TXT) || return 1
+    aaaa=$(query "$server" "$name" AAAA) || return 1
+    cname=$(query "$server" "$name" CNAME) || return 1
+    if [ -z "$a$txt$aaaa$cname" ]; then
+        printf '%s\n' absent
+    elif [ "$a" = "$address" ] && [ "$txt" = "\"$marker\"" ] &&
+         [ -z "$aaaa$cname" ]; then
+        printf '%s\n' present
+    else
+        echo "DNS name $name on $server is not the expected lab-owned record." >&2
+        exit 1
+    fi
+}
+
+any_present=false
+any_absent=false
+{% for record in application_dns_records %}
+for server in "$primary" "$secondary"; do
+    state=$(record_state "$server" {{ record.name | quote }} {{ record.address | quote }} {{ record.marker | quote }})
+    case "$state" in
+        present) any_present=true ;;
+        absent) any_absent=true ;;
+        *) echo "Unexpected DNS record state." >&2; exit 1 ;;
+    esac
+done
+{% endfor %}
+if [ "$any_present" = true ] && [ "$any_absent" = false ]; then
+    echo unchanged
+    exit 0
+fi
+if [ "$any_present" = true ]; then
+    echo "Application DNS records are partial or not replicated; refusing to replace them." >&2
+    exit 1
+fi
+
+cache=$(mktemp /tmp/ubuntu-lab-dns.XXXXXX)
+export KRB5CCNAME="FILE:$cache"
+cleanup() {
+    kdestroy -c "$KRB5CCNAME" 2>/dev/null || true
+    rm -f -- "$cache"
+    unset admin_password
+}
+trap cleanup EXIT
+printf '%s\n' "$admin_password" | kinit "Administrator@$(printf '%s' "$domain" | tr '[:lower:]' '[:upper:]')"
+unset admin_password
+nsupdate -g <<EOF
+server {{ dib_primary_release }}-0.$domain
+zone $domain.
+{% for record in application_dns_records %}
+prereq nxdomain {{ record.name }}.
+{% endfor %}
+{% for record in application_dns_records %}
+update add {{ record.name }}. 60 A {{ record.address }}
+update add {{ record.name }}. 60 TXT "{{ record.marker }}"
+{% endfor %}
+send
+EOF
+
+for server in "$primary" "$secondary"; do
+    attempt=0
+    while [ "$attempt" -lt 12 ]; do
+        converged=true
+{% for record in application_dns_records %}
+        state=$(record_state "$server" {{ record.name | quote }} {{ record.address | quote }} {{ record.marker | quote }})
+        if [ "$state" != present ]; then converged=false; fi
+{% endfor %}
+        if [ "$converged" = true ]; then
+            break
+        fi
+        attempt=$((attempt + 1))
+        sleep 5
+    done
+    if [ "$attempt" -ge 12 ]; then
+        echo "Application DNS records did not converge on $server." >&2
+        exit 1
+    fi
+done
+echo application-dns-created

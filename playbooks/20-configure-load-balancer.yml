@@ -1,0 +1,70 @@
+---
+- name: Configure the RKE2 API load balancer and VIP failover
+  hosts: rke2_servers
+  become: true
+  serial: 1
+  tasks:
+    - name: Install pinned HAProxy and Keepalived packages
+      ansible.builtin.apt:
+        name:
+          - "haproxy={{ haproxy_package_version }}"
+          - "keepalived={{ keepalived_package_version }}"
+        state: present
+        update_cache: true
+
+    - name: Install the backend health checker
+      ansible.builtin.copy:
+        src: "{{ lab_project_dir }}/scripts/check_haproxy_backends.py"
+        dest: /usr/local/libexec/check_haproxy_backends.py
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Configure HAProxy
+      ansible.builtin.template:
+        src: "{{ lab_project_dir }}/templates/haproxy.cfg.j2"
+        dest: /etc/haproxy/haproxy.cfg
+        owner: root
+        group: root
+        mode: "0644"
+        validate: /usr/sbin/haproxy -c -f %s
+      notify: Restart HAProxy
+
+    - name: Enable and start HAProxy
+      ansible.builtin.service:
+        name: haproxy
+        enabled: true
+        state: started
+
+    - name: Apply HAProxy configuration before enabling failover checks
+      ansible.builtin.meta: flush_handlers
+
+    - name: Configure Keepalived
+      ansible.builtin.template:
+        src: "{{ lab_project_dir }}/templates/keepalived.conf.j2"
+        dest: /etc/keepalived/keepalived.conf
+        owner: root
+        group: root
+        mode: "0644"
+        validate: /usr/sbin/keepalived --config-test=%s
+      notify: Restart Keepalived
+
+    - name: Enable and start Keepalived
+      ansible.builtin.service:
+        name: keepalived
+        enabled: true
+        state: started
+
+    - name: Apply Keepalived configuration on this node
+      ansible.builtin.meta: flush_handlers
+
+  handlers:
+    - name: Restart HAProxy
+      ansible.builtin.service:
+        name: haproxy
+        state: restarted
+
+    - name: Restart Keepalived
+      ansible.builtin.service:
+        name: keepalived
+        state: restarted

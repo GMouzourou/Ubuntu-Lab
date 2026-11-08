@@ -1,0 +1,24 @@
+apiVersion: metallb.io/v1beta1
+kind: IPAddressPool
+metadata:
+  name: lan
+  namespace: metallb-system
+spec:
+  addresses:
+    - "{{ metallb_start }}-{{ metallb_end }}"
+{% for node in groups['rke2_servers'] %}
+---
+apiVersion: metallb.io/v1beta1
+kind: L2Advertisement
+metadata:
+  name: lan-{{ node }}
+  namespace: metallb-system
+spec:
+  ipAddressPools:
+    - lan
+  interfaces:
+    - {{ hostvars[node].lan_interface }}
+  nodeSelectors:
+    - matchLabels:
+        kubernetes.io/hostname: {{ node }}
+{% endfor %}

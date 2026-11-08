@@ -1,0 +1,180 @@
+---
+- name: Configure the workload intermediate as a cert-manager ClusterIssuer
+  hosts: rke2_servers[0]
+  become: true
+  gather_facts: false
+  vars:
+    workload_ca_material_dir: "{{ lab_project_dir }}/inventory/pki"
+    workload_ca_secret_name: workload-ca-key-pair
+    workload_ca_chain: "{{ (lookup('ansible.builtin.file', workload_ca_material_dir ~ '/workload-intermediate-ca.pem') | trim) ~ '\n' ~ (lookup('ansible.builtin.file',
+      workload_ca_material_dir ~ '/root-ca.pem') | trim) ~ '\n' }}"
+    workload_ca_key: "{{ (workload_pki.workload_intermediate_ca_key | trim) ~ '\n' }}"
+    workload_ca_kubectl:
+      - /var/lib/rancher/rke2/bin/kubectl
+      - --kubeconfig=/etc/rancher/rke2/rke2.yaml
+      - --request-timeout=330s
+  tasks:
+    - name: Require Secret encryption on every server before importing the signing key
+      ansible.builtin.include_tasks: ../tasks/require-secret-encryption.yml
+
+    - name: Validate the workload intermediate chain using the public root
+      ansible.builtin.command:
+        argv:
+          - openssl
+          - verify
+          - -CAfile
+          - "{{ workload_ca_material_dir }}/root-ca.pem"
+          - "{{ workload_ca_material_dir }}/workload-intermediate-ca.pem"
+      delegate_to: localhost
+      become: false
+      changed_when: false
+
+    - name: Require both CA certificates to outlive a new 90-day leaf
+      ansible.builtin.command:
+        argv:
+          - openssl
+          - x509
+          - -in
+          - "{{ workload_ca_material_dir }}/{{ item }}"
+          - -noout
+          - -checkend
+          - "7776000"
+      delegate_to: localhost
+      become: false
+      loop: [root-ca.pem, workload-intermediate-ca.pem]
+      changed_when: false
+
+    - name: Inspect the workload CA constraints
+      ansible.builtin.command:
+        argv:
+          - openssl
+          - x509
+          - -in
+          - "{{ workload_ca_material_dir }}/workload-intermediate-ca.pem"
+          - -noout
+          - -ext
+          - basicConstraints,keyUsage
+      delegate_to: localhost
+      become: false
+      register: workload_ca_constraints
+      changed_when: false
+
+    - name: Require the leaf-signing workload CA rather than the root or RKE2 intermediate
+      ansible.builtin.assert:
+        that:
+          - "'CA:TRUE, pathlen:0' in workload_ca_constraints.stdout"
+          - "'X509v3 Basic Constraints: critical' in workload_ca_constraints.stdout"
+          - "'X509v3 Key Usage: critical' in workload_ca_constraints.stdout"
+          - "'Certificate Sign' in workload_ca_constraints.stdout"
+          - "'CRL Sign' in workload_ca_constraints.stdout"
+
+    - name: Read the public signing certificate's public key
+      ansible.builtin.command:
+        argv:
+          - openssl
+          - x509
+          - -in
+          - "{{ workload_ca_material_dir }}/workload-intermediate-ca.pem"
+          - -noout
+          - -pubkey
+      delegate_to: localhost
+      become: false
+      register: workload_certificate_public_key
+      changed_when: false
+
+    - name: Check for an existing workload issuer before importing signing material
+      ansible.builtin.command:
+        argv: "{{ workload_ca_kubectl + ['get', 'clusterissuer', 'domain-ca-issuer', '--ignore-not-found', '-o', 'json'] }}"
+      register: workload_existing_issuer
+      changed_when: false
+
+    - name: Refuse implicit changes to an existing issuer's signing authority
+      ansible.builtin.assert:
+        that:
+          - "(workload_existing_issuer.stdout | from_json).spec == {'ca': {'secretName': workload_ca_secret_name}}"
+        fail_msg: The existing domain-ca-issuer uses different signing settings; resolve its migration explicitly.
+      when: workload_existing_issuer.stdout | length > 0
+
+    - name: Import only the verified workload signing key without plaintext files or logged payloads
+      vars:
+        ansible_pipelining: true
+      block:
+        - name: Load the inline-encrypted PKI Vault values on the control machine
+          ansible.builtin.include_tasks: ../tasks/load-vault.yml
+          vars:
+            lab_vault_section: pki
+            lab_vault_legacy_file: "{{ lab_project_dir }}/inventory/pki-vault.yml"
+            lab_vault_target: workload_pki
+
+        - name: Derive the vaulted signing key's public key using stdin only
+          ansible.builtin.command:
+            argv: [openssl, pkey, -pubout]
+            stdin: "{{ workload_ca_key }}"
+          delegate_to: localhost
+          become: false
+          register: workload_private_key_public_part
+          changed_when: false
+          no_log: true
+
+        - name: Require the vaulted key to match the workload certificate
+          ansible.builtin.assert:
+            that:
+              - workload_private_key_public_part.stdout | trim == workload_certificate_public_key.stdout | trim
+          no_log: true
+
+        - name: Read the existing signing Secret without exposing its key
+          ansible.builtin.command:
+            argv: "{{ workload_ca_kubectl + ['get', 'secret', workload_ca_secret_name, '-n', 'cert-manager', '--ignore-not-found', '-o', 'json'] }}"
+          register: workload_existing_secret
+          changed_when: false
+          no_log: true
+
+        - name: Refuse implicit signing-key replacement or adoption of an unrelated Secret
+          ansible.builtin.assert:
+            that:
+              - secret.type == 'kubernetes.io/tls'
+              - secret.metadata.labels['app.kubernetes.io/managed-by'] == 'ubuntu-lab'
+              - secret.data['tls.crt'] | b64decode == workload_ca_chain
+              - secret.data['tls.key'] | b64decode == workload_ca_key
+          vars:
+            secret: "{{ workload_existing_secret.stdout | from_json }}"
+          when: workload_existing_secret.stdout | length > 0
+          no_log: true
+
+        - name: Create the signing Secret using stdin and never store a secret manifest
+          ansible.builtin.command:
+            argv: "{{ workload_ca_kubectl + ['create', '-f', '-'] }}"
+            stdin: >-
+              {{ {'apiVersion': 'v1', 'kind': 'Secret',
+                  'metadata': {'name': workload_ca_secret_name, 'namespace': 'cert-manager',
+                               'labels': {'app.kubernetes.io/managed-by': 'ubuntu-lab'}},
+                  'type': 'kubernetes.io/tls',
+                  'data': {'tls.crt': workload_ca_chain | b64encode,
+                           'tls.key': workload_ca_key | b64encode}} | to_json }}
+          when: workload_existing_secret.stdout | length == 0
+          changed_when: true
+          no_log: true
+      rescue:
+        - name: Report the failed signing-material operation without leaking its payload
+          ansible.builtin.fail:
+            msg: "Workload CA import failed at '{{ ansible_failed_task.name }}'. Check the vaulted key/certificate match and existing Secret identity. Signing material
+              was not logged; rotation requires a separate procedure."
+
+    - name: Configure the common workload issuer
+      ansible.builtin.command:
+        argv: "{{ workload_ca_kubectl + ['apply', '-f', '-'] }}"
+        stdin: |
+          apiVersion: cert-manager.io/v1
+          kind: ClusterIssuer
+          metadata:
+            name: domain-ca-issuer
+          spec:
+            ca:
+              secretName: {{ workload_ca_secret_name }}
+      register: workload_issuer_apply
+      changed_when: "' created' in workload_issuer_apply.stdout or ' configured' in workload_issuer_apply.stdout"
+
+    - name: Require the workload ClusterIssuer to be Ready
+      ansible.builtin.command:
+        argv: "{{ workload_ca_kubectl + ['wait', 'clusterissuer/domain-ca-issuer', '--for=condition=Ready', '--timeout=300s'] }}"
+      changed_when: false

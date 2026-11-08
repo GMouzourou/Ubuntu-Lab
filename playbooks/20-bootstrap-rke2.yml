@@ -1,0 +1,206 @@
+---
+- name: Bootstrap the pinned three-server RKE2 cluster
+  hosts: rke2_servers
+  become: true
+  gather_facts: true
+  order: inventory
+  serial: 1
+  any_errors_fatal: true
+  tasks:
+    - name: Confirm the initial server is first in inventory order
+      ansible.builtin.assert:
+        that:
+          - groups["rke2_servers"][0] == rke2_initial_server
+          - rke2_initial_server in groups["rke2_servers"]
+        fail_msg: The configured initial RKE2 server must be first in rke2_servers inventory order.
+
+    - name: Check that the initial server has staged custom CA files
+      ansible.builtin.stat:
+        path: /var/lib/rancher/rke2/.custom-ca-prepared
+      register: rke2_ca_prepared
+      when: inventory_hostname == rke2_initial_server
+
+    - name: Require custom CA preparation before RKE2 startup
+      ansible.builtin.assert:
+        that:
+          - rke2_ca_prepared.stat.exists
+        fail_msg: Run playbooks/20-prepare-rke2-ca.yml on a clean cluster before bootstrapping RKE2.
+      when: inventory_hostname == rke2_initial_server
+
+    - name: Load the encrypted RKE2 cluster token
+      ansible.builtin.include_tasks: ../tasks/load-vault.yml
+      vars:
+        lab_vault_section: rke2
+        lab_vault_legacy_file: "{{ rke2_token_vault_file | default(lab_project_dir ~ '/inventory/rke2-vault.yml') }}"
+        lab_vault_target: rke2_credentials
+
+    - name: Generate the token only before any RKE2 server has been initialized
+      when:
+        - rke2_credentials.rke2_token is not defined
+        - inventory_hostname == rke2_initial_server
+      block:
+        - name: Check every server for existing RKE2 state before generating a token
+          ansible.builtin.stat:
+            path: "{{ item.1 }}"
+            get_checksum: false
+            get_mime: false
+            get_attributes: false
+          delegate_to: "{{ item.0 }}"
+          loop: "{{ groups['rke2_servers'] | product(['/usr/local/bin/rke2', '/var/lib/rancher/rke2/server/db', '/var/lib/rancher/rke2/server/token', '/etc/rancher/rke2/config.yaml',
+            '/etc/rancher/rke2/rke2.yaml']) | list }}"
+          register: rke2_token_state
+
+        - name: Refuse replacement token generation for an existing cluster
+          ansible.builtin.assert:
+            that:
+              - rke2_token_state.results | selectattr('stat.exists') | list | length == 0
+            fail_msg: RKE2 state exists but its recovery token is missing; restore the original encrypted token rather than generating another.
+
+        - name: Persist a new cryptographic token only in the encrypted consolidated Vault
+          lab_rke2_token:
+            path: "{{ lab_vault_file }}"
+          become: false
+          no_log: true
+
+        - name: Reload the newly persisted encrypted token
+          ansible.builtin.include_tasks: ../tasks/load-vault.yml
+          vars:
+            lab_vault_section: rke2
+            lab_vault_legacy_file: "{{ rke2_token_vault_file | default(lab_project_dir ~ '/inventory/rke2-vault.yml') }}"
+            lab_vault_target: rke2_credentials
+
+    - name: Retain the encrypted RKE2 token without displaying it
+      ansible.builtin.set_fact:
+        rke2_token: "{{ rke2_credentials.rke2_token }}"
+      no_log: true
+
+    - name: Validate the vaulted RKE2 token
+      ansible.builtin.assert:
+        that:
+          - rke2_token is defined
+          - rke2_token is match("^[A-Fa-f0-9]{64,}$")
+        fail_msg: The Vault file must define rke2_token as at least 32 random bytes encoded in hexadecimal.
+      no_log: true
+
+    - name: Check for an existing RKE2 binary
+      ansible.builtin.stat:
+        path: /usr/local/bin/rke2
+      register: rke2_binary
+
+    - name: Read the installed RKE2 version
+      ansible.builtin.command:
+        argv:
+          - /usr/local/bin/rke2
+          - --version
+      register: rke2_installed_version
+      changed_when: false
+      when: rke2_binary.stat.exists
+
+    - name: Reject an RKE2 version that differs from inventory
+      ansible.builtin.assert:
+        that:
+          - rke2_version in rke2_installed_version.stdout
+        fail_msg: An RKE2 binary is already installed at a different version; resolve it before bootstrap.
+      when: rke2_binary.stat.exists
+
+    - name: Create the RKE2 configuration directory
+      ansible.builtin.file:
+        path: /etc/rancher/rke2
+        state: directory
+        owner: root
+        group: root
+        mode: "0750"
+
+    - name: Configure this server with the VIP certificate SAN and bootstrap role
+      ansible.builtin.template:
+        src: "{{ lab_project_dir }}/templates/rke2-config.yaml.j2"
+        dest: /etc/rancher/rke2/config.yaml
+        owner: root
+        group: root
+        mode: "0600"
+      register: rke2_config
+      no_log: true
+
+    - name: Create the RKE2 server manifest directory
+      ansible.builtin.file:
+        path: /var/lib/rancher/rke2/server/manifests
+        state: directory
+        owner: root
+        group: root
+        mode: "0700"
+
+    - name: Keep the Multus CNI configuration across node restarts
+      ansible.builtin.template:
+        src: "{{ lab_project_dir }}/templates/rke2-multus-config.yaml.j2"
+        dest: /var/lib/rancher/rke2/server/manifests/rke2-multus-config.yaml
+        owner: root
+        group: root
+        mode: "0600"
+
+    - name: Download the official RKE2 installer
+      ansible.builtin.get_url:
+        url: https://get.rke2.io
+        dest: /tmp/rke2-install.sh
+        owner: root
+        group: root
+        mode: "0700"
+      when: not rke2_binary.stat.exists
+
+    - name: Install the pinned RKE2 server version
+      ansible.builtin.command:
+        argv:
+          - /tmp/rke2-install.sh
+      environment:
+        INSTALL_RKE2_VERSION: "{{ rke2_version }}"
+        INSTALL_RKE2_TYPE: server
+      when: not rke2_binary.stat.exists
+      changed_when: true
+
+    - name: Enable and start the RKE2 server
+      ansible.builtin.systemd_service:
+        name: rke2-server.service
+        enabled: true
+        state: started
+      register: rke2_service
+
+    - name: Restart RKE2 when an existing server configuration changes
+      ansible.builtin.systemd_service:
+        name: rke2-server.service
+        state: restarted
+      when:
+        - rke2_config.changed
+        - not rke2_service.changed
+
+    - name: Wait for the RKE2 registration API
+      ansible.builtin.wait_for:
+        host: 127.0.0.1
+        port: 9345
+        timeout: 900
+
+    - name: Wait for the Kubernetes API to become ready
+      ansible.builtin.command:
+        argv:
+          - /var/lib/rancher/rke2/bin/kubectl
+          - --kubeconfig=/etc/rancher/rke2/rke2.yaml
+          - --server=https://127.0.0.1:6443
+          - --request-timeout=10s
+          - get
+          - --raw=/readyz
+      register: rke2_api_readiness
+      changed_when: false
+      retries: 90
+      delay: 10
+      until: rke2_api_readiness.rc == 0 and rke2_api_readiness.stdout | trim == "ok"
+
+    - name: Require this node to be Ready before proceeding to the next server
+      ansible.builtin.command:
+        argv:
+          - /var/lib/rancher/rke2/bin/kubectl
+          - --kubeconfig=/etc/rancher/rke2/rke2.yaml
+          - --request-timeout=330s
+          - wait
+          - --for=condition=Ready
+          - --timeout=300s
+          - node
+          - "{{ inventory_hostname }}"
+      changed_when: false
