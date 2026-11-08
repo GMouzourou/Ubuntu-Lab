@@ -1,0 +1,92 @@
+---
+- name: Restore same-container signaling for Ubuntu's stacked containerd profile
+  hosts: rke2_servers
+  become: true
+  gather_facts: false
+  vars:
+    containerd_apparmor_profile: /etc/apparmor.d/cri-containerd.apparmor.d
+    rke2_apparmor_dropin: /etc/systemd/system/rke2-server.service.d/10-containerd-apparmor.conf
+  tasks:
+    - name: Require Ubuntu's unprivileged-unconfined restriction to remain enabled
+      ansible.builtin.command:
+        argv: [sysctl, -n, kernel.apparmor_restrict_unprivileged_unconfined]
+      register: apparmor_restriction
+      changed_when: false
+      failed_when: apparmor_restriction.rc != 0 or apparmor_restriction.stdout != '1'
+
+    - name: Check whether containerd's default profile is already loaded
+      ansible.builtin.command:
+        argv:
+          - grep
+          - -F
+          - "cri-containerd.apparmor.d "
+          - /sys/kernel/security/apparmor/profiles
+      register: containerd_apparmor_loaded
+      changed_when: false
+      failed_when: false
+
+    - name: Install the narrow stacked-peer AppArmor profile
+      ansible.builtin.template:
+        src: "{{ lab_project_dir }}/templates/cri-containerd.apparmor.d.j2"
+        dest: "{{ containerd_apparmor_profile }}"
+        owner: root
+        group: root
+        mode: "0644"
+      register: containerd_apparmor_profile_file
+
+    - name: Validate the profile without loading it
+      ansible.builtin.command:
+        argv:
+          - /usr/sbin/apparmor_parser
+          - -Q
+          - -K
+          - "{{ containerd_apparmor_profile }}"
+      changed_when: false
+
+    - name: Load the profile now without restarting RKE2
+      ansible.builtin.command:
+        argv:
+          - /usr/sbin/apparmor_parser
+          - -r
+          - -W
+          - "{{ containerd_apparmor_profile }}"
+      when: containerd_apparmor_profile_file.changed or containerd_apparmor_loaded.rc != 0
+      changed_when: true
+
+    - name: Create the RKE2 systemd drop-in directory
+      ansible.builtin.file:
+        path: /etc/systemd/system/rke2-server.service.d
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Ensure the profile is loaded before future RKE2 starts
+      ansible.builtin.template:
+        src: "{{ lab_project_dir }}/templates/rke2-containerd-apparmor.conf.j2"
+        dest: "{{ rke2_apparmor_dropin }}"
+        owner: root
+        group: root
+        mode: "0644"
+      notify: Reload systemd
+
+    - name: Verify the loaded containerd profile remains enforcing
+      ansible.builtin.command:
+        argv:
+          - grep
+          - -F
+          - "cri-containerd.apparmor.d (enforce)"
+          - /sys/kernel/security/apparmor/profiles
+      changed_when: false
+
+    - name: Verify Ubuntu's unprivileged-unconfined restriction remains enabled
+      ansible.builtin.command:
+        argv: [sysctl, -n, kernel.apparmor_restrict_unprivileged_unconfined]
+      register: apparmor_restriction_after
+      changed_when: false
+      failed_when: apparmor_restriction_after.rc != 0 or apparmor_restriction_after.stdout != '1'
+
+  handlers:
+    - name: Reload systemd
+      ansible.builtin.systemd_service:
+        daemon_reload: true

@@ -1,0 +1,37 @@
+---
+- name: Install the Domain-In-A-Box primary and secondary controllers
+  hosts: rke2_servers[0]
+  become: true
+  gather_facts: false
+  vars_files:
+    - ../vars/domain-in-a-box.yml
+  tasks:
+    - name: Require a pinned release chart
+      ansible.builtin.assert:
+        that:
+          - dib_chart_sha256 is match('^[0-9a-f]{64}$')
+        fail_msg: Set dib_chart_sha256 to the SHA-256 of the v{{ dib_version }} release chart.
+
+    - name: Require resources from playbooks/40-prepare-domain-in-a-box.yml
+      ansible.builtin.command:
+        argv: "{{ dib_kubectl + ['get', '-n', dib_namespace, '-o', 'name'] + item }}"
+      loop:
+        - [secret/dib-credentials, secret/dib-sysvol-writer, secret/dib-sysvol-reader]
+        - ["network-attachment-definitions.k8s.cni.cncf.io/{{ dib_stork_network_name }}"]
+      changed_when: false
+
+    - name: Require ready controller and Stork certificates
+      ansible.builtin.command:
+        argv: "{{ dib_kubectl + ['wait', '-n', dib_namespace, '--for=condition=Ready', '--timeout=60s', 'certificate/' ~ item] }}"
+      loop:
+        - "{{ dib_primary_release }}-controller-tls"
+        - "{{ dib_secondary_release }}-controller-tls"
+        - "{{ dib_primary_release }}-stork-server-tls"
+      changed_when: false
+
+    - name: Install the primary, then join the secondary
+      ansible.builtin.include_tasks: ../tasks/install-dib-controller.yml
+      loop: "{{ dib_controllers }}"
+      loop_control:
+        loop_var: controller
+        label: "{{ controller.release }}"

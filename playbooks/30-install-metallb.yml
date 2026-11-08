@@ -1,0 +1,48 @@
+---
+- name: Install pinned MetalLB and the explicit LAN address pool
+  hosts: rke2_servers[0]
+  become: true
+  gather_facts: false
+  vars:
+    chart_name: metallb
+    chart_namespace: metallb-system
+    chart_wait_timeout: 5m
+    chart_version: "{{ lab_charts.metallb.version }}"
+    chart_url: "{{ lab_charts.metallb.url }}"
+    chart_sha256: "{{ lab_charts.metallb.sha256 }}"
+    chart_values:
+      controller:
+        image:
+          tag: "{{ lab_images.metallb_tag }}"
+      speaker:
+        image:
+          tag: "{{ lab_images.metallb_tag }}"
+      frrk8s:
+        enabled: false
+    metallb_kubectl:
+      - /var/lib/rancher/rke2/bin/kubectl
+      - --kubeconfig=/etc/rancher/rke2/rke2.yaml
+      - --request-timeout=330s
+  tasks:
+    - name: Require the initial server first in inventory
+      ansible.builtin.assert:
+        that:
+          - inventory_hostname == rke2_initial_server
+
+    - name: Install the pinned MetalLB chart
+      ansible.builtin.include_tasks: ../tasks/install-pinned-chart.yml
+
+    - name: Wait for controller and speakers
+      ansible.builtin.command:
+        argv: "{{ metallb_kubectl + ['rollout', 'status', '-n', chart_namespace, item, '--timeout=300s'] }}"
+      loop:
+        - deployment/metallb-controller
+        - daemonset/metallb-speaker
+      changed_when: false
+
+    - name: Apply the inventory-defined LAN pool and physical-interface advertisements
+      ansible.builtin.command:
+        argv: "{{ metallb_kubectl + ['apply', '-f', '-'] }}"
+        stdin: "{{ lookup('ansible.builtin.template', lab_project_dir ~ '/templates/metallb-pool.yaml.j2') }}"
+      register: metallb_pool_apply
+      changed_when: "' created' in metallb_pool_apply.stdout or ' configured' in metallb_pool_apply.stdout"

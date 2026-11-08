@@ -1,0 +1,252 @@
+---
+- name: Install pinned standalone PostgreSQL for application dependencies
+  hosts: rke2_servers[0]
+  become: true
+  gather_facts: false
+  vars:
+    chart_name: postgresql
+    chart_namespace: postgres
+    chart_wait_timeout: 5m
+    chart_version: "{{ lab_charts.postgresql.version }}"
+    chart_url: "{{ lab_charts.postgresql.url }}"
+    chart_sha256: "{{ lab_charts.postgresql.sha256 }}"
+    postgresql_recovery_approved: false
+    postgresql_metrics_role: ubuntu_lab_metrics
+    chart_values:
+      fullnameOverride: postgres
+      architecture: standalone
+      podAnnotations:
+        ubuntu-lab.io/tls-reloader-sha256: "{{ (lookup('ansible.builtin.file', lab_project_dir ~ '/templates/postgresql-tls-reload.sh.j2') ~ lookup('ansible.builtin.file',
+          lab_project_dir ~ '/templates/postgresql-post-renderer.sh.j2')) | hash('sha256') }}"
+      image:
+        repository: docker.io/library/postgres
+        tag: "{{ lab_images.postgresql_tag }}"
+      auth:
+        existingSecret: postgres-auth
+        database: stork
+        username: stork
+      config:
+        localAuthMethod: scram-sha-256
+        allowedClientCIDRs: [10.42.0.0/16]
+        allowedReplicationCIDRs: []
+      standalone:
+        persistence:
+          enabled: true
+          storageClass: longhorn
+          size: 20Gi
+          retentionPolicy:
+            whenDeleted: Retain
+            whenScaled: Retain
+        resources:
+          requests: { cpu: 250m, memory: 512Mi }
+          limits: { cpu: "2", memory: 2Gi }
+      tls:
+        enabled: true
+        existingSecret: postgresql-tls
+        sslMode: verify-full
+        volumePermissions:
+          enabled: false
+      service:
+        type: ClusterIP
+      serviceAccount:
+        automountServiceAccountToken: false
+      networkPolicy:
+        enabled: true
+        ingress:
+          allowSameNamespace: false
+          extraFrom:
+            - namespaceSelector:
+                matchLabels:
+                  kubernetes.io/metadata.name: gitea
+              podSelector:
+                matchLabels:
+                  app.kubernetes.io/name: gitea
+                  app.kubernetes.io/instance: gitea
+            - namespaceSelector:
+                matchLabels:
+                  kubernetes.io/metadata.name: dib
+              podSelector:
+                matchLabels:
+                  app.kubernetes.io/component: stork-server
+            - namespaceSelector:
+                matchLabels:
+                  kubernetes.io/metadata.name: postgres
+              podSelector:
+                matchLabels:
+                  app.kubernetes.io/name: ubuntu-lab-postgresql-exporter
+                  app.kubernetes.io/instance: postgres
+        egress:
+          enabled: true
+          allowSameNamespacePostgreSQL: false
+          allowDNS: false
+          allowHTTPS: false
+      metrics:
+        enabled: false
+      backup:
+        enabled: false
+        images:
+          postgresql:
+            tag: "{{ lab_images.postgresql_tag }}"
+    application_kubectl:
+      - /var/lib/rancher/rke2/bin/kubectl
+      - --kubeconfig=/etc/rancher/rke2/rke2.yaml
+      - --request-timeout=330s
+  tasks:
+    - name: Require Secret encryption on every server
+      ansible.builtin.include_tasks: ../tasks/require-secret-encryption.yml
+
+    - name: Read any existing database namespace
+      ansible.builtin.include_tasks: ../tasks/check-application-namespace.yml
+      vars:
+        application_namespace: "{{ chart_namespace }}"
+
+    - name: Create the project-owned internal database namespace
+      ansible.builtin.include_tasks: ../tasks/create-application-namespace.yml
+      vars:
+        application_namespace: "{{ chart_namespace }}"
+
+    - name: Check for persisted database claims before importing credentials
+      ansible.builtin.command:
+        argv: "{{ application_kubectl + ['get', 'pvc', '-n', 'postgres', '-o', 'name'] }}"
+      register: postgres_existing_claims
+      changed_when: false
+
+    - name: Load only the encrypted application Vault into memory
+      ansible.builtin.include_tasks: ../tasks/load-vault.yml
+      vars:
+        lab_vault_section: applications
+        lab_vault_legacy_file: "{{ lab_project_dir }}/inventory/application-vault.yml"
+        lab_vault_target: application_credentials
+
+    - name: Resolve database credentials before creating or validating the Secret
+      ansible.builtin.include_tasks: ../tasks/resolve-application-credential.yml
+      loop:
+        - credential: postgres_admin_password
+          namespace: postgres
+          secret: postgres-auth
+          data_key: postgres-password
+          persistent_data: "{{ postgres_existing_claims.stdout | length > 0 }}"
+        - credential: stork_database_password
+          namespace: postgres
+          secret: postgres-auth
+          data_key: user-password
+          generate: true
+          persistent_data: "{{ postgres_existing_claims.stdout | length > 0 }}"
+      loop_control:
+        loop_var: credential_source
+        label: "{{ credential_source.credential }}"
+
+    - name: Create or validate the immutable database credentials
+      ansible.builtin.include_tasks: ../tasks/create-application-secret.yml
+      no_log: true
+      vars:
+        application_secret_namespace: postgres
+        application_secret_name: postgres-auth
+        application_secret_values:
+          postgres-password: "{{ application_credentials.postgres_admin_password }}"
+          user-password: "{{ application_credentials.stork_database_password }}"
+        application_persistent_data_exists: "{{ postgres_existing_claims.stdout | length > 0 }}"
+
+    - name: Require the workload CA issuer
+      ansible.builtin.command:
+        argv: "{{ application_kubectl + ['wait', 'clusterissuer/domain-ca-issuer', '--for=condition=Ready', '--timeout=300s'] }}"
+      changed_when: false
+
+    - name: Configure the owned PostgreSQL certificate and wait for readiness
+      ansible.builtin.include_tasks: ../tasks/configure-application-certificate.yml
+      vars:
+        application_certificate_name: postgresql-tls
+        application_certificate_template: postgresql-certificate.yaml.j2
+
+    - name: Check ownership of the PostgreSQL TLS reload ConfigMap
+      ansible.builtin.command:
+        argv: "{{ application_kubectl + ['get', 'configmap/postgresql-tls-reloader', '-n', 'postgres', '--ignore-not-found', '-o', 'json'] }}"
+      register: postgres_existing_reload_config
+      changed_when: false
+
+    - name: Refuse adopting an unrelated PostgreSQL TLS reload ConfigMap
+      ansible.builtin.assert:
+        that:
+          - config.metadata.get('labels', {}).get('ubuntu-lab.io/component') == 'postgresql-tls-reloader'
+          - config.metadata.get('labels', {}).get('app.kubernetes.io/managed-by') == 'Helm'
+          - config.metadata.get('annotations', {}).get('meta.helm.sh/release-name') == 'postgresql'
+          - config.metadata.get('annotations', {}).get('meta.helm.sh/release-namespace') == 'postgres'
+        fail_msg: Resolve the unrelated TLS reload ConfigMap before installing PostgreSQL.
+      vars:
+        config: "{{ postgres_existing_reload_config.stdout | from_json }}"
+      when: postgres_existing_reload_config.stdout | length > 0
+
+    - name: Install the checksum-pinned database chart without passwords in Helm values
+      ansible.builtin.include_tasks: ../tasks/install-pinned-chart.yml
+      vars:
+        chart_recovery_approved: "{{ postgresql_recovery_approved | bool }}"
+        chart_post_renderer: /var/lib/ubuntu-lab/charts/postgresql-post-renderer.sh
+        chart_post_renderer_template: "{{ lab_project_dir }}/templates/postgresql-post-renderer.sh.j2"
+
+    - name: Require the standalone database rollout
+      ansible.builtin.command:
+        argv: "{{ application_kubectl + ['rollout', 'status', 'statefulset/postgres', '-n', 'postgres', '--timeout=300s'] }}"
+      changed_when: false
+
+    - name: Read the existing PostgreSQL metrics identity Secret without displaying it
+      ansible.builtin.command:
+        argv: "{{ application_kubectl + ['get', 'secret/postgres-metrics-auth', '-n', 'postgres', '--ignore-not-found', '-o', 'json'] }}"
+      register: postgres_metrics_secret
+      changed_when: false
+      no_log: true
+
+    - name: Inspect the PostgreSQL metrics role without changing it
+      ansible.builtin.command:
+        argv: "{{ application_kubectl + ['exec', '-i', '-n', 'postgres', 'statefulset/postgres', '-c', 'postgresql', '--', 'bash', '-c', lookup('ansible.builtin.template',
+          lab_project_dir ~ '/templates/postgresql-metrics-user.sh.j2'), '--', 'inspect'] }}"
+        stdin: "{{ application_credentials.postgres_admin_password }}"
+      register: postgres_metrics_role_before
+      changed_when: false
+      no_log: true
+
+    - name: Refuse recreating a metrics role after its password Secret was removed
+      ansible.builtin.assert:
+        that:
+          - postgres_metrics_secret.stdout | length > 0 or postgres_metrics_role_before.stdout == 'absent'
+        fail_msg: The PostgreSQL metrics role exists without its protected Secret; reconcile it explicitly before proceeding.
+      no_log: true
+
+    - name: Resolve the PostgreSQL metrics password without replacing an existing role
+      ansible.builtin.include_tasks: ../tasks/resolve-application-credential.yml
+      vars:
+        credential_source:
+          credential: postgres_metrics_password
+          namespace: postgres
+          secret: postgres-metrics-auth
+          data_key: password
+          generate: true
+          persistent_data: "{{ postgres_metrics_role_before.stdout != 'absent' }}"
+
+    - name: Require a distinct strong PostgreSQL metrics password
+      ansible.builtin.assert:
+        that:
+          - application_credentials.postgres_metrics_password is match('^[A-Za-z0-9_-]{32,}$')
+          - application_credentials.postgres_metrics_password not in [application_credentials.postgres_admin_password,
+            application_credentials.stork_database_password]
+        fail_msg: PostgreSQL metrics credentials must be distinct and URL-safe.
+      no_log: true
+
+    - name: Create or validate the dedicated PostgreSQL metrics identity Secret
+      ansible.builtin.include_tasks: ../tasks/create-application-secret.yml
+      no_log: true
+      vars:
+        application_secret_namespace: postgres
+        application_secret_name: postgres-metrics-auth
+        application_secret_values:
+          username: "{{ postgresql_metrics_role }}"
+          password: "{{ application_credentials.postgres_metrics_password }}"
+        application_persistent_data_exists: false
+
+    - name: Create or verify the restricted PostgreSQL metrics role without rotating application credentials
+      ansible.builtin.command:
+        argv: "{{ application_kubectl + ['exec', '-i', '-n', 'postgres', 'statefulset/postgres', '-c', 'postgresql', '--', 'bash', '-c', lookup('ansible.builtin.template',
+          lab_project_dir ~ '/templates/postgresql-metrics-user.sh.j2'), '--', 'ensure'] }}"
+        stdin: "{{ application_credentials.postgres_admin_password }}\n{{ application_credentials.postgres_metrics_password }}"
+      register: postgres_metrics_role_ensure
+      changed_when: postgres_metrics_role_ensure.stdout == 'created'
+      no_log: true

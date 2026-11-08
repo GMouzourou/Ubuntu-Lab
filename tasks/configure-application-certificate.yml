@@ -1,0 +1,36 @@
+---
+- name: Read the existing application Certificate
+  ansible.builtin.command:
+    argv: "{{ application_kubectl + ['get', 'certificate/' ~ application_certificate_name, '-n', chart_namespace, '--ignore-not-found', '-o', 'json'] }}"
+  register: application_existing_certificate
+  changed_when: false
+
+- name: Refuse replacing an unrelated application Certificate
+  ansible.builtin.assert:
+    that:
+      - (application_existing_certificate.stdout | from_json).metadata.get('labels', {}).get('app.kubernetes.io/managed-by') == 'ubuntu-lab'
+  when: application_existing_certificate.stdout | length > 0
+
+- name: Read only the existing leaf Secret name
+  ansible.builtin.command:
+    argv: "{{ application_kubectl + ['get', 'secret/' ~ application_certificate_name, '-n', chart_namespace, '--ignore-not-found', '-o', 'jsonpath={.metadata.name}']
+      }}"
+  register: application_existing_tls_secret
+  changed_when: false
+
+- name: Refuse adopting a leaf Secret without the project's Certificate
+  ansible.builtin.assert:
+    that:
+      - application_existing_tls_secret.stdout | length == 0 or application_existing_certificate.stdout | length > 0
+
+- name: Apply the project-owned application Certificate
+  ansible.builtin.command:
+    argv: "{{ application_kubectl + ['apply', '-f', '-'] }}"
+    stdin: "{{ lookup('ansible.builtin.template', lab_project_dir ~ '/templates/' ~ application_certificate_template) }}"
+  register: application_certificate_apply
+  changed_when: "' created' in application_certificate_apply.stdout or ' configured' in application_certificate_apply.stdout"
+
+- name: Wait for the application Certificate to be Ready
+  ansible.builtin.command:
+    argv: "{{ application_kubectl + ['wait', 'certificate/' ~ application_certificate_name, '-n', chart_namespace, '--for=condition=Ready', '--timeout=300s'] }}"
+  changed_when: false

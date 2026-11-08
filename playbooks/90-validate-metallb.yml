@@ -1,0 +1,89 @@
+---
+- name: Validate MetalLB allocation and real LAN HTTP reachability
+  hosts: rke2_servers[0]
+  become: true
+  gather_facts: false
+  vars:
+    metallb_test_namespace: ubuntu-lab-metallb-test
+    metallb_test_image: "{{ lab_images.smoke_test }}"
+    metallb_kubectl:
+      - /var/lib/rancher/rke2/bin/kubectl
+      - --kubeconfig=/etc/rancher/rke2/rke2.yaml
+      - --request-timeout=330s
+  tasks:
+    - name: Create the disposable namespace and refuse any existing one
+      ansible.builtin.command:
+        argv: "{{ metallb_kubectl + ['create', 'namespace', metallb_test_namespace] }}"
+      changed_when: true
+
+    - name: Exercise a disposable load-balanced service
+      block:
+        - name: Create an HTTP pod and LoadBalancer service
+          ansible.builtin.command:
+            argv: "{{ metallb_kubectl + ['create', '-f', '-'] }}"
+            stdin: "{{ lookup('ansible.builtin.template', lab_project_dir ~ '/templates/metallb-smoke-test.yaml.j2') }}"
+          changed_when: true
+
+        - name: Wait for the HTTP pod
+          ansible.builtin.command:
+            argv: "{{ metallb_kubectl + ['wait', '-n', metallb_test_namespace, '--for=condition=Ready', '--timeout=300s', 'pod/http'] }}"
+          changed_when: false
+
+        - name: Wait for an allocated load-balancer address
+          ansible.builtin.command:
+            argv: "{{ metallb_kubectl + ['get', 'service/http', '-n', metallb_test_namespace, '-o', 'jsonpath={.status.loadBalancer.ingress[0].ip}'] }}"
+          register: metallb_test_address
+          changed_when: false
+          retries: 60
+          delay: 5
+          until: metallb_test_address.rc == 0 and metallb_test_address.stdout | trim | length > 0
+
+        - name: Require the allocated address to belong to the configured pool
+          ansible.builtin.command:
+            argv:
+              - python3
+              - -c
+              - "import ipaddress,sys; start,allocated,end=map(ipaddress.ip_address,sys.argv[1:]); assert start <= allocated <= end, 'Allocated address is outside
+                the inventory pool'"
+              - "{{ metallb_start }}"
+              - "{{ metallb_test_address.stdout | trim }}"
+              - "{{ metallb_end }}"
+          changed_when: false
+
+        - name: Verify the service from every node over its LAN address
+          ansible.builtin.uri:
+            url: "http://{{ metallb_test_address.stdout | trim }}:8080/"
+            use_proxy: false
+            return_content: true
+            status_code: 200
+          delegate_to: "{{ item }}"
+          loop: "{{ groups['rke2_servers'] }}"
+          register: metallb_node_http
+          retries: 10
+          delay: 3
+          until: metallb_node_http.status | default(0) == 200 and metallb_node_http.content | default('') | trim == 'ubuntu-lab-metallb'
+
+        - name: Verify Layer-2 service reachability from the control machine
+          ansible.builtin.uri:
+            url: "http://{{ metallb_test_address.stdout | trim }}:8080/"
+            use_proxy: false
+            return_content: true
+            status_code: 200
+          delegate_to: localhost
+          become: false
+          register: metallb_control_http
+          retries: 10
+          delay: 3
+          until: metallb_control_http.status | default(0) == 200 and metallb_control_http.content | default('') | trim == 'ubuntu-lab-metallb'
+      always:
+        - name: Remove all owned HTTP test resources
+          ansible.builtin.command:
+            argv: "{{ metallb_kubectl + ['delete', 'namespace', metallb_test_namespace, '--wait=true', '--timeout=300s'] }}"
+          changed_when: true
+
+        - name: Verify HTTP test cleanup
+          ansible.builtin.command:
+            argv: "{{ metallb_kubectl + ['get', 'namespace', metallb_test_namespace, '--ignore-not-found', '-o', 'name'] }}"
+          register: metallb_test_cleanup
+          changed_when: false
+          failed_when: metallb_test_cleanup.rc != 0 or metallb_test_cleanup.stdout | trim != ''

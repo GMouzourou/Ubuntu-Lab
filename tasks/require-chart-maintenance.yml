@@ -1,0 +1,44 @@
+---
+- name: Require an exact chart maintenance authorization
+  ansible.builtin.assert:
+    that:
+      - chart_maintenance is mapping
+      - >-
+        chart_maintenance.keys() | list | sort ==
+        ['namespace', 'release', 'source_chart', 'source_revision',
+         'source_values_sha256', 'target_chart', 'target_chart_sha256', 'target_values_sha256']
+      - chart_maintenance.source_revision is integer
+      - chart_maintenance.source_revision > 0
+      - chart_maintenance.source_values_sha256 is match('^[a-f0-9]{64}$')
+      - chart_maintenance.target_values_sha256 is match('^[a-f0-9]{64}$')
+      - chart_maintenance.target_chart_sha256 is match('^[a-f0-9]{64}$')
+    fail_msg: Chart maintenance requires an exact release, source revision/chart/value hash and target chart/archive/value hashes.
+
+- name: Refuse stale, mismatched or downgrade chart maintenance
+  ansible.builtin.assert:
+    that:
+      - chart_releases.stdout | from_json | length == 1
+      - release.status == 'deployed'
+      - chart_maintenance.namespace == chart_namespace
+      - chart_maintenance.release == chart_release_name | default(chart_name)
+      - release.name == chart_maintenance.release
+      - release.namespace == chart_maintenance.namespace
+      - release.chart == chart_maintenance.source_chart
+      - release.revision | int == chart_maintenance.source_revision
+      - chart_maintenance.target_chart == chart_name ~ '-' ~ chart_version
+      - chart_maintenance.target_chart_sha256 == chart_sha256
+      - release.chart.startswith(chart_name ~ '-')
+      - >-
+        chart_version | regex_replace('^v', '') is version(
+        source_version | regex_replace('^v', ''), '>=', version_type='semver')
+      - chart_existing_values.rc == 0
+      - >-
+        chart_existing_values.stdout | from_json | to_json(sort_keys=True, separators=(',', ':')) | hash('sha256')
+        == chart_maintenance.source_values_sha256
+      - >-
+        chart_values | to_json(sort_keys=True, separators=(',', ':')) | hash('sha256')
+        == chart_maintenance.target_values_sha256
+    fail_msg: The chart maintenance authorization is stale, targets another release, requests a downgrade or differs from the reviewed archive or values.
+  vars:
+    release: "{{ (chart_releases.stdout | from_json)[0] }}"
+    source_version: "{{ release.chart[chart_name | length + 1 :] }}"

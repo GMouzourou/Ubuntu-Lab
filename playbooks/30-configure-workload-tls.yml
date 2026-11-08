@@ -1,0 +1,124 @@
+---
+- name: Configure workload TLS using only the RKE2-bundled Traefik
+  hosts: rke2_servers[0]
+  become: true
+  gather_facts: false
+  vars:
+    workload_tls_kubectl:
+      - /var/lib/rancher/rke2/bin/kubectl
+      - --kubeconfig=/etc/rancher/rke2/rke2.yaml
+      - --request-timeout=330s
+    workload_traefik_manifest: /var/lib/rancher/rke2/server/manifests/rke2-traefik-config.yaml
+  tasks:
+    - name: Require the workload issuer to be Ready
+      ansible.builtin.command:
+        argv: "{{ workload_tls_kubectl + ['wait', 'clusterissuer/domain-ca-issuer', '--for=condition=Ready', '--timeout=300s'] }}"
+      changed_when: false
+
+    - name: Require the expected bundled Traefik chart
+      ansible.builtin.command:
+        argv: "{{ workload_tls_kubectl + ['get', 'helmchart/rke2-traefik', '-n', 'kube-system', '-o', 'json'] }}"
+      register: workload_bundled_traefik
+      changed_when: false
+
+    - name: Refuse implicit ingress-controller version changes
+      ansible.builtin.assert:
+        that:
+          - rke2_version == workload_traefik_rke2_version
+          - (workload_bundled_traefik.stdout | from_json).metadata.annotations['helm.cattle.io/chart-url'] == workload_traefik_chart_url
+
+    - name: Read any existing packaged-controller configuration
+      ansible.builtin.command:
+        argv: "{{ workload_tls_kubectl + ['get', 'helmchartconfig/rke2-traefik', '-n', 'kube-system', '--ignore-not-found', '-o', 'json'] }}"
+      register: workload_existing_traefik_config
+      changed_when: false
+
+    - name: Refuse to overwrite unrelated ingress-controller settings
+      ansible.builtin.assert:
+        that:
+          - existing.metadata.get('labels', {}).get('app.kubernetes.io/managed-by') == 'ubuntu-lab' or existing.spec.valuesContent | from_yaml ==
+            desired.spec.valuesContent | from_yaml
+        fail_msg: Existing Traefik overrides are not owned by this project; merge them explicitly before continuing.
+      vars:
+        existing: "{{ workload_existing_traefik_config.stdout | from_json }}"
+        desired: "{{ lookup('ansible.builtin.template', lab_project_dir ~ '/templates/rke2-traefik-config.yaml.j2') | from_yaml }}"
+      when: workload_existing_traefik_config.stdout | length > 0
+
+    - name: Check ownership before configuring default certificate resources
+      ansible.builtin.command:
+        argv: "{{ workload_tls_kubectl + ['get', item, '-n', 'kube-system', '--ignore-not-found', '-o', 'json'] }}"
+      loop:
+        - certificate/traefik-workload-tls
+        - tlsstore/default
+      register: workload_existing_defaults
+      changed_when: false
+
+    - name: Refuse to replace another operator's default TLS resources
+      ansible.builtin.assert:
+        quiet: true
+        that:
+          - (item.stdout | from_json).metadata.get('labels', {}).get('app.kubernetes.io/managed-by') == 'ubuntu-lab'
+      loop: "{{ workload_existing_defaults.results }}"
+      loop_control:
+        label: "{{ item.item }}"
+      when: item.stdout | length > 0
+
+    - name: Check only the default leaf Secret's name before allowing certificate management
+      ansible.builtin.command:
+        argv: "{{ workload_tls_kubectl + ['get', 'secret/traefik-workload-tls', '-n', 'kube-system', '--ignore-not-found', '-o', 'jsonpath={.metadata.name}'] }}"
+      register: workload_existing_leaf_secret
+      changed_when: false
+
+    - name: Refuse implicit adoption of a leaf Secret without the project's Certificate
+      ansible.builtin.assert:
+        that:
+          - workload_existing_leaf_secret.stdout | length == 0 or workload_existing_defaults.results[0].stdout | length > 0
+        fail_msg: An existing default leaf Secret has no project-owned Certificate; review its ownership before continuing.
+
+    - name: Issue the wildcard leaf and select it as Traefik's default certificate
+      ansible.builtin.command:
+        argv: "{{ workload_tls_kubectl + ['apply', '-f', '-'] }}"
+        stdin: "{{ lookup('ansible.builtin.template', lab_project_dir ~ '/templates/traefik-workload-tls.yaml.j2') }}"
+      register: workload_default_tls_apply
+      changed_when: "' created' in workload_default_tls_apply.stdout or ' configured' in workload_default_tls_apply.stdout"
+
+    - name: Wait for the default wildcard certificate
+      ansible.builtin.command:
+        argv: "{{ workload_tls_kubectl + ['wait', 'certificate/traefik-workload-tls', '-n', 'kube-system', '--for=condition=Ready', '--timeout=300s'] }}"
+      changed_when: false
+
+    - name: Persist the packaged-controller override without a second Traefik installation
+      ansible.builtin.template:
+        src: "{{ lab_project_dir }}/templates/rke2-traefik-config.yaml.j2"
+        dest: "{{ workload_traefik_manifest }}"
+        owner: root
+        group: root
+        mode: "0600"
+
+    - name: Apply the same persistent packaged-controller override immediately
+      ansible.builtin.command:
+        argv: "{{ workload_tls_kubectl + ['apply', '-f', workload_traefik_manifest] }}"
+      register: workload_traefik_config_apply
+      changed_when: "' created' in workload_traefik_config_apply.stdout or ' configured' in workload_traefik_config_apply.stdout"
+
+    - name: Wait for the actual Traefik LoadBalancer service and LAN address
+      ansible.builtin.command:
+        argv: "{{ workload_tls_kubectl + ['get', 'service/rke2-traefik', '-n', 'kube-system', '-o', 'json'] }}"
+      register: workload_traefik_service
+      changed_when: false
+      retries: 90
+      delay: 5
+      until: >-
+        workload_traefik_service.rc == 0 and
+        (workload_traefik_service.stdout | from_json).spec.type == 'LoadBalancer' and
+        (workload_traefik_service.stdout | from_json).status.get('loadBalancer', {}).get('ingress', []) | length > 0
+
+    - name: Wait for the bundled Traefik rollout
+      ansible.builtin.command:
+        argv: "{{ workload_tls_kubectl + ['rollout', 'status', 'daemonset/rke2-traefik', '-n', 'kube-system', '--timeout=300s'] }}"
+      changed_when: false
+
+    - name: Report the ingress address without implying DNS has been configured
+      ansible.builtin.debug:
+        msg: "Ingress LAN address: {{ (workload_traefik_service.stdout | from_json).status.loadBalancer.ingress[0].ip }}. Configure application DNS separately; wildcard
+          certificates do not create DNS records."

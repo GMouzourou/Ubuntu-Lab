@@ -1,0 +1,20 @@
+apiVersion: k8s.cni.cncf.io/v1
+kind: NetworkAttachmentDefinition
+metadata:
+  name: {{ dib_stork_network_name }}
+  namespace: {{ dib_namespace }}
+  labels:
+    app.kubernetes.io/managed-by: ubuntu-lab
+spec:
+  config: |-
+    {{ {
+      'cniVersion': '0.4.0',
+      'name': dib_stork_network_name,
+      'type': 'macvlan',
+      'master': dib_lan_interface,
+      'mode': 'bridge',
+      'ipam': {
+        'type': 'static',
+        'addresses': [{'address': dib_stork_ip ~ '/' ~ dib_prefix_length}]
+      }
+    } | to_json }}

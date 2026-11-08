@@ -1,0 +1,22 @@
+---
+- name: Install the public home root CA into Ubuntu host trust stores
+  hosts: rke2_servers
+  become: true
+  gather_facts: false
+  tasks:
+    - name: Install only the public root certificate
+      ansible.builtin.copy:
+        src: "{{ lab_project_dir }}/inventory/pki/root-ca.pem"
+        dest: /usr/local/share/ca-certificates/home-lab-root-ca.crt
+        owner: root
+        group: root
+        mode: "0644"
+        validate: /usr/bin/openssl x509 -in %s -noout
+      notify: Update the Ubuntu certificate trust store
+
+  handlers:
+    - name: Update the Ubuntu certificate trust store
+      ansible.builtin.command:
+        argv:
+          - /usr/sbin/update-ca-certificates
+      changed_when: true

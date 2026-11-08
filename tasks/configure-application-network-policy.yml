@@ -1,0 +1,23 @@
+---
+- name: Read the application network policy
+  ansible.builtin.command:
+    argv: "{{ application_kubectl + ['get', 'networkpolicy/' ~ application_network_policy_name, '-n', chart_namespace, '--ignore-not-found', '-o', 'json'] }}"
+  register: application_existing_network_policy
+  changed_when: false
+
+- name: Refuse replacing an unrelated application network policy
+  ansible.builtin.assert:
+    that:
+      - policy.metadata.get('labels', {}).get('app.kubernetes.io/managed-by') == 'ubuntu-lab'
+      - "policy.spec.podSelector == {'matchLabels': application_network_policy_selector}"
+    fail_msg: The existing network policy is not owned by this application; review it before proceeding.
+  vars:
+    policy: "{{ application_existing_network_policy.stdout | from_json }}"
+  when: application_existing_network_policy.stdout | length > 0
+
+- name: Apply the owned application network policy
+  ansible.builtin.command:
+    argv: "{{ application_kubectl + ['apply', '-f', '-'] }}"
+    stdin: "{{ lookup('ansible.builtin.template', lab_project_dir ~ '/templates/application-network-policy.yaml.j2') }}"
+  register: application_network_policy_apply
+  changed_when: "'created' in application_network_policy_apply.stdout or 'configured' in application_network_policy_apply.stdout"

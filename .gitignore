@@ -1,0 +1,13 @@
+.venv/
+__pycache__/
+*.pyc
+/inventory/lab.yml
+/inventory/pki/
+/inventory/pki-vault.yml
+/inventory/rke2-vault.yml
+/inventory/application-vault.yml
+/inventory/external-dns-vault.yml
+/inventory/vault.yml
+/inventory/.vault-pass
+/inventory/*.lock
+/inventory/.rke2-vault-*

@@ -1,0 +1,37 @@
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: traefik-workload-tls
+  namespace: kube-system
+  labels:
+    app.kubernetes.io/managed-by: ubuntu-lab
+spec:
+  secretName: traefik-workload-tls
+  dnsNames:
+    - "*.{{ lab_dns_suffix }}"
+  issuerRef:
+    name: domain-ca-issuer
+    kind: ClusterIssuer
+    group: cert-manager.io
+  isCA: false
+  usages:
+    - digital signature
+    - key encipherment
+    - server auth
+  duration: 2160h
+  renewBefore: 360h
+  privateKey:
+    algorithm: RSA
+    size: 2048
+    rotationPolicy: Always
+---
+apiVersion: traefik.io/v1alpha1
+kind: TLSStore
+metadata:
+  name: default
+  namespace: kube-system
+  labels:
+    app.kubernetes.io/managed-by: ubuntu-lab
+spec:
+  defaultCertificate:
+    secretName: traefik-workload-tls

@@ -1,0 +1,116 @@
+---
+dib_namespace: dib
+dib_chart_url: "https://github.com/GMouzourou/Domain-In-A-Box/releases/download/v{{ dib_version }}/domain-in-a-box-{{ dib_version }}.tgz"
+dib_primary_release: dib-primary
+dib_secondary_release: dib-secondary
+dib_realm: "{{ lab_dns_suffix | upper }}"
+dib_netbios_name: "{{ lab_dns_suffix.split('.') | first | upper }}"
+dib_dns_forwarders: "1.1.1.1; 8.8.8.8;"
+dib_dhcp_enabled: true
+dib_storage_class: longhorn
+dib_storage_size: 20Gi
+dib_stork_network_name: dib-stork-macvlan
+dib_prefix_length: "{{ lab_subnet.split('/') | last }}"
+dib_lan_interface: "{{ hostvars[dib_primary_node].lan_interface }}"
+dib_stork_server_host: "{{ dib_primary_release }}-stork-server.{{ dib_namespace }}.svc.cluster.local"
+dib_postgresql_host: postgres.postgres.svc.cluster.local
+dib_kubectl:
+  - /var/lib/rancher/rke2/bin/kubectl
+  - --kubeconfig=/etc/rancher/rke2/rke2.yaml
+  - --request-timeout=330s
+dib_helm:
+  - /usr/local/bin/helm
+  - --kubeconfig=/etc/rancher/rke2/rke2.yaml
+dib_controllers:
+  - role: primary
+    release: "{{ dib_primary_release }}"
+    node: "{{ dib_primary_node }}"
+    address: "{{ dib_primary_ip }}"
+  - role: secondary
+    release: "{{ dib_secondary_release }}"
+    node: "{{ dib_secondary_node }}"
+    address: "{{ dib_secondary_ip }}"
+
+dib_common_values:
+  domain:
+    realm: "{{ dib_realm }}"
+    name: "{{ dib_netbios_name }}"
+    dhcpPool: "{{ dhcp_start }}-{{ dhcp_end }}"
+    dnsForwarders: "{{ dib_dns_forwarders }}"
+  dhcpHA:
+    enabled: "{{ dib_dhcp_enabled | bool }}"
+    primaryAddress: "{{ dib_primary_ip if dib_dhcp_enabled | bool else '' }}"
+    standbyAddress: "{{ dib_secondary_ip if dib_dhcp_enabled | bool else '' }}"
+  credentials:
+    secretName: dib-credentials
+  database:
+    external:
+      enabled: true
+      host: "{{ dib_postgresql_host }}"
+      name: stork
+      user: stork
+      passwordSecret:
+        name: dib-credentials
+        key: stork-db-password
+      tls:
+        sslMode: verify-full
+        rootCertSecretName: "{{ dib_primary_release }}-controller-tls"
+  persistence:
+    enabled: true
+    storageClass: "{{ dib_storage_class }}"
+    size: "{{ dib_storage_size }}"
+
+dib_primary_values:
+  fullnameOverride: "{{ dib_primary_release }}"
+  domain:
+    controllerMode: primary
+    dhcpEnabled: "{{ dib_dhcp_enabled | bool }}"
+  sysvolSync:
+    enabled: true
+    secretName: dib-sysvol-writer
+    peerAddress: "{{ dib_secondary_ip }}"
+  storkServer:
+    enabled: true
+  multus:
+    enabled: true
+    createNAD: true
+    networkName: "{{ dib_primary_release }}-macvlan"
+    storkServerNetworkName: "{{ dib_stork_network_name }}"
+    masterInterface: "{{ hostvars[dib_primary_node].lan_interface }}"
+    address: "{{ dib_primary_ip }}/{{ dib_prefix_length }}"
+    gateway: "{{ lab_gateway }}"
+  tls:
+    controller:
+      secretName: "{{ dib_primary_release }}-controller-tls"
+    storkServer:
+      secretName: "{{ dib_primary_release }}-stork-server-tls"
+  nodeSelector:
+    kubernetes.io/hostname: "{{ dib_primary_node }}"
+
+dib_secondary_values:
+  fullnameOverride: "{{ dib_secondary_release }}"
+  domain:
+    controllerMode: secondary
+    joinServer: "{{ dib_primary_ip }}"
+    dhcpEnabled: false
+  sysvolSync:
+    enabled: true
+    secretName: dib-sysvol-reader
+    writerAddress: "{{ dib_primary_ip }}"
+  storkServer:
+    enabled: false
+    host: "{{ dib_stork_server_host }}"
+  multus:
+    enabled: true
+    createNAD: true
+    networkName: "{{ dib_secondary_release }}-macvlan"
+    masterInterface: "{{ hostvars[dib_secondary_node].lan_interface }}"
+    address: "{{ dib_secondary_ip }}/{{ dib_prefix_length }}"
+    gateway: "{{ lab_gateway }}"
+  tls:
+    controller:
+      secretName: "{{ dib_secondary_release }}-controller-tls"
+    storkServer:
+      secretName: "{{ dib_primary_release }}-stork-server-tls"
+  nodeSelector:
+    kubernetes.io/hostname: "{{ dib_secondary_node }}"

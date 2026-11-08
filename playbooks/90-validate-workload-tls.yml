@@ -1,0 +1,208 @@
+---
+- name: Validate named and wildcard workload TLS over the actual LAN ingress
+  hosts: rke2_servers[0]
+  become: true
+  gather_facts: false
+  vars:
+    workload_tls_test_namespace: ubuntu-lab-workload-tls-test
+    workload_tls_test_hostname: "tls-smoke.{{ lab_dns_suffix }}"
+    workload_tls_test_image: "{{ lab_images.smoke_test }}"
+    workload_tls_kubectl:
+      - /var/lib/rancher/rke2/bin/kubectl
+      - --kubeconfig=/etc/rancher/rke2/rke2.yaml
+      - --request-timeout=330s
+    workload_tls_expected_certificates: []
+    workload_tls_public_sources:
+      - namespace: "{{ workload_tls_test_namespace }}"
+        secret: tls-smoke
+        hostname: "{{ workload_tls_test_hostname }}"
+      - namespace: kube-system
+        secret: traefik-workload-tls
+        hostname: "tls-default-check.{{ lab_dns_suffix }}"
+    workload_tls_peer_verifier: |
+      import hashlib
+      import socket
+      import ssl
+      import sys
+
+      address, hostname, root, fingerprint = sys.argv[1:]
+      context = ssl.create_default_context(cafile=root)
+      with socket.create_connection((address, 443), timeout=10) as connection:
+          with context.wrap_socket(connection, server_hostname=hostname) as peer:
+              actual = hashlib.sha256(peer.getpeercert(binary_form=True)).hexdigest()
+              if actual != fingerprint:
+                  raise SystemExit("Served certificate differs from the requested certificate")
+      print("Trusted hostname and exact certificate identity verified")
+  tasks:
+    - name: Create the disposable namespace and refuse any existing one
+      ansible.builtin.command:
+        argv: "{{ workload_tls_kubectl + ['create', 'namespace', workload_tls_test_namespace] }}"
+      changed_when: true
+
+    - name: Exercise trusted certificates and the bundled ingress controller
+      block:
+        - name: Create a namespaced certificate, backend and explicit TLS Ingress
+          ansible.builtin.command:
+            argv: "{{ workload_tls_kubectl + ['create', '-f', '-'] }}"
+            stdin: "{{ lookup('ansible.builtin.template', lab_project_dir ~ '/templates/workload-tls-smoke-test.yaml.j2') }}"
+          changed_when: true
+
+        - name: Wait for the backend and both certificates
+          ansible.builtin.command:
+            argv: "{{ workload_tls_kubectl + ['wait', item.resource, '-n', item.namespace, '--for=condition=Ready', '--timeout=300s'] }}"
+          loop:
+            - { resource: pod/http, namespace: "{{ workload_tls_test_namespace }}" }
+            - { resource: certificate/tls-smoke, namespace: "{{ workload_tls_test_namespace }}" }
+            - { resource: certificate/traefik-workload-tls, namespace: kube-system }
+          changed_when: false
+
+        - name: Read the actual ingress LAN address
+          ansible.builtin.command:
+            argv: "{{ workload_tls_kubectl + ['get', 'service/rke2-traefik', '-n', 'kube-system', '-o', 'jsonpath={.status.loadBalancer.ingress[0].ip}'] }}"
+          register: workload_tls_address
+          changed_when: false
+
+        - name: Require the address to belong to the reserved MetalLB pool
+          ansible.builtin.command:
+            argv:
+              - python3
+              - -c
+              - "import ipaddress,sys; start,allocated,end=map(ipaddress.ip_address,sys.argv[1:]); assert start <= allocated <= end, 'Ingress address is outside the
+                inventory pool'"
+              - "{{ metallb_start }}"
+              - "{{ workload_tls_address.stdout | trim }}"
+              - "{{ metallb_end }}"
+          changed_when: false
+
+        - name: Retrieve only public certificate chains and never leaf private keys
+          ansible.builtin.command:
+            argv: "{{ workload_tls_kubectl + ['get', 'secret/' ~ item.secret, '-n', item.namespace, '-o', 'jsonpath={.data.tls\\.crt}'] }}"
+          loop: "{{ workload_tls_public_sources }}"
+          loop_control:
+            label: "{{ item.hostname }}"
+          register: workload_tls_public_chains
+          changed_when: false
+          no_log: true
+
+        - name: Verify the exact workload issuer, hostname and server-auth certificate purpose
+          ansible.builtin.command:
+            argv:
+              - openssl
+              - verify
+              - -trusted
+              - "{{ lab_project_dir }}/inventory/pki/workload-intermediate-ca.pem"
+              - -partial_chain
+              - -purpose
+              - sslserver
+              - -verify_hostname
+              - "{{ item.item.hostname }}"
+              - /dev/stdin
+            stdin: "{{ item.stdout | b64decode }}"
+          delegate_to: localhost
+          become: false
+          loop: "{{ workload_tls_public_chains.results }}"
+          loop_control:
+            label: "{{ item.item.hostname }}"
+          changed_when: false
+
+        - name: Compute public leaf identities without retrieving any signing keys
+          ansible.builtin.command:
+            argv: [openssl, x509, -noout, -fingerprint, -sha256]
+            stdin: "{{ item.stdout | b64decode }}"
+          delegate_to: localhost
+          become: false
+          loop: "{{ workload_tls_public_chains.results }}"
+          loop_control:
+            label: "{{ item.item.hostname }}"
+          register: workload_tls_fingerprints
+          changed_when: false
+
+        - name: Record the two expected public identities
+          ansible.builtin.set_fact:
+            workload_tls_expected_certificates: "{{ workload_tls_expected_certificates + [{'hostname': item.item.item.hostname, 'sha256': item.stdout.split('=')[1]
+              | replace(':', '') | lower | trim}] }}"
+          loop: "{{ workload_tls_fingerprints.results }}"
+          loop_control:
+            label: "{{ item.item.item.hostname }}"
+
+        - name: Check named and default-wildcard SNI with real root trust from every client
+          ansible.builtin.command:
+            argv:
+              - python3
+              - -c
+              - "{{ workload_tls_peer_verifier }}"
+              - "{{ workload_tls_address.stdout | trim }}"
+              - "{{ item[1].hostname }}"
+              - "{{ (lab_project_dir ~ '/inventory/pki/root-ca.pem') if item[0] == 'localhost' else '/usr/local/share/ca-certificates/home-lab-root-ca.crt' }}"
+              - "{{ item[1].sha256 }}"
+          delegate_to: "{{ item[0] }}"
+          become: "{{ item[0] != 'localhost' }}"
+          loop: "{{ (groups['rke2_servers'] + ['localhost']) | product(workload_tls_expected_certificates) | list }}"
+          loop_control:
+            label: "{{ item[0] }} / {{ item[1].hostname }}"
+          register: workload_tls_peer
+          changed_when: false
+          retries: 10
+          delay: 3
+          until: workload_tls_peer.rc == 0
+
+        - name: Verify the HTTPS application response from every node and the control machine
+          ansible.builtin.command:
+            argv:
+              - curl
+              - --silent
+              - --show-error
+              - --fail
+              - --max-time
+              - "20"
+              - --noproxy
+              - "*"
+              - --cacert
+              - "{{ (lab_project_dir ~ '/inventory/pki/root-ca.pem') if item == 'localhost' else '/usr/local/share/ca-certificates/home-lab-root-ca.crt' }}"
+              - --resolve
+              - "{{ workload_tls_test_hostname }}:443:{{ workload_tls_address.stdout | trim }}"
+              - "https://{{ workload_tls_test_hostname }}/"
+          delegate_to: "{{ item }}"
+          become: "{{ item != 'localhost' }}"
+          loop: "{{ groups['rke2_servers'] + ['localhost'] }}"
+          register: workload_tls_http
+          changed_when: false
+          retries: 10
+          delay: 3
+          until: workload_tls_http.rc == 0 and workload_tls_http.stdout | trim == 'ubuntu-lab-workload-tls'
+
+        - name: Verify permanent HTTP-to-HTTPS redirects from every client
+          ansible.builtin.command:
+            argv:
+              - curl
+              - --silent
+              - --show-error
+              - --max-time
+              - "20"
+              - --noproxy
+              - "*"
+              - --resolve
+              - "{{ workload_tls_test_hostname }}:80:{{ workload_tls_address.stdout | trim }}"
+              - --output
+              - /dev/null
+              - --write-out
+              - "%{http_code} %{redirect_url}"
+              - "http://{{ workload_tls_test_hostname }}/"
+          delegate_to: "{{ item }}"
+          become: "{{ item != 'localhost' }}"
+          loop: "{{ groups['rke2_servers'] + ['localhost'] }}"
+          register: workload_tls_redirect
+          changed_when: false
+          failed_when: workload_tls_redirect.rc != 0 or workload_tls_redirect.stdout != '301 https://' ~ workload_tls_test_hostname ~ '/'
+      always:
+        - name: Remove only the owned TLS test namespace and its certificate/backend
+          ansible.builtin.command:
+            argv: "{{ workload_tls_kubectl + ['delete', 'namespace', workload_tls_test_namespace, '--wait=true', '--timeout=300s'] }}"
+          changed_when: true
+
+        - name: Verify TLS test cleanup
+          ansible.builtin.command:
+            argv: "{{ workload_tls_kubectl + ['get', 'namespace', workload_tls_test_namespace, '--ignore-not-found', '-o', 'name'] }}"
+          register: workload_tls_cleanup
+          changed_when: false
+          failed_when: workload_tls_cleanup.rc != 0 or workload_tls_cleanup.stdout | trim != ''

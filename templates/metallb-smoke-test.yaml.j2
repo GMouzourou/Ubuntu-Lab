@@ -1,0 +1,59 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: http
+  namespace: {{ metallb_test_namespace }}
+  labels:
+    app: http-test
+spec:
+  nodeName: {{ rke2_initial_server }}
+  automountServiceAccountToken: false
+  containers:
+    - name: http
+      image: {{ metallb_test_image }}
+      command: ["sh", "-ec", "printf 'ubuntu-lab-metallb\\n' > /www/index.html; exec httpd -f -p 8080 -h /www"]
+      ports:
+        - containerPort: 8080
+      readinessProbe:
+        httpGet:
+          path: /
+          port: 8080
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop: ["ALL"]
+        seccompProfile:
+          type: RuntimeDefault
+      volumeMounts:
+        - name: web
+          mountPath: /www
+      resources:
+        requests:
+          cpu: 10m
+          memory: 8Mi
+        limits:
+          cpu: 100m
+          memory: 32Mi
+  securityContext:
+    fsGroup: 65534
+  volumes:
+    - name: web
+      emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: http
+  namespace: {{ metallb_test_namespace }}
+  annotations:
+    metallb.io/address-pool: lan
+spec:
+  type: LoadBalancer
+  selector:
+    app: http-test
+  ports:
+    - port: 8080
+      targetPort: 8080

@@ -1,0 +1,41 @@
+---
+external_dns_namespace: application-dns
+external_dns_release: application-dns
+external_dns_chart_url: "https://github.com/GMouzourou/Domain-In-A-Box/releases/download/v{{ external_dns_version }}/domain-in-a-box-external-dns-bridge-{{ external_dns_version }}.tgz"
+external_dns_username: dib-edns
+external_dns_owner_id: ubuntu-lab-ingress
+external_dns_vault_file: "{{ lab_project_dir }}/inventory/external-dns-vault.yml"
+external_dns_image_tag: "{{ external_dns_version }}"
+external_dns_provision_dir: /run/ubuntu-lab-external-dns
+external_dns_controllers:
+  - hostname: "{{ dib_primary_release }}-0.{{ lab_dns_suffix }}"
+    address: "{{ dib_primary_ip }}"
+  - hostname: "{{ dib_secondary_release }}-0.{{ lab_dns_suffix }}"
+    address: "{{ dib_secondary_ip }}"
+external_dns_allowed_networks: "{{ metallb_start | lab_address_range_cidrs(metallb_end) }}"
+external_dns_protected_names: [git, grafana, rancher]
+external_dns_values:
+  realm: "{{ dib_realm }}"
+  zone: "{{ lab_dns_suffix }}"
+  username: "{{ external_dns_username }}"
+  ownerID: "{{ external_dns_owner_id }}"
+  controllers: "{{ external_dns_controllers }}"
+  allowedNetworks: "{{ external_dns_allowed_networks }}"
+  protectedNames: "{{ external_dns_protected_names }}"
+  ingressClassNames: [traefik]
+  credentials:
+    existingSecret: dns-credentials
+  trust:
+    existingSecret: dns-trust
+  bridgeImage:
+    tag: "{{ external_dns_image_tag }}"
+external_dns_provision_config:
+  realm: "{{ dib_realm }}"
+  zone: "{{ lab_dns_suffix }}"
+  username: "{{ external_dns_username }}"
+  ownerID: "{{ external_dns_owner_id }}"
+  controllers: "{{ external_dns_controllers }}"
+  allowedNetworks: "{{ external_dns_allowed_networks }}"
+  protectedNames: "{{ external_dns_protected_names }}"
+  passwordFile: "{{ external_dns_provision_dir }}/password"
+  caFile: "{{ external_dns_provision_dir }}/ca.pem"

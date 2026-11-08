@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# Creates or verifies the paired SYSVOL synchronization Secrets. Private keys
+# exist only in a temporary directory on this host and in the two Secrets.
+set -euo pipefail
+umask 077
+
+MODE="$1"
+NAMESPACE={{ dib_namespace }}
+WRITER_ADDRESS={{ dib_primary_ip }}
+KUBECTL=({{ dib_kubectl | map('quote') | join(' ') }})
+
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+
+fail() {
+    printf '%s\n' "$1" >&2
+    exit 1
+}
+
+secret_value() {
+    "${KUBECTL[@]}" get "secret/$1" -n "$NAMESPACE" -o "jsonpath={.data.$2}" | base64 -d > "$work/$3"
+}
+
+public_key() {
+    ssh-keygen -y -f "$1" | cut -d' ' -f1,2
+}
+
+case "$MODE" in
+create)
+    ssh-keygen -q -t ed25519 -N '' -C dib-sysvol-client -f "$work/id_ed25519"
+    ssh-keygen -q -t ed25519 -N '' -C dib-sysvol-writer -f "$work/ssh_host_ed25519_key"
+    printf '%s %s\n' "$WRITER_ADDRESS" "$(cut -d' ' -f1,2 "$work/ssh_host_ed25519_key.pub")" > "$work/known_hosts"
+    for secret in writer reader; do
+        if [[ "$secret" == writer ]]; then
+            files=(--from-file=ssh_host_ed25519_key="$work/ssh_host_ed25519_key" --from-file=id_ed25519.pub="$work/id_ed25519.pub")
+        else
+            files=(--from-file=id_ed25519="$work/id_ed25519" --from-file=known_hosts="$work/known_hosts")
+        fi
+        "${KUBECTL[@]}" create secret generic "dib-sysvol-$secret" -n "$NAMESPACE" "${files[@]}" --dry-run=client -o json \
+            | "${KUBECTL[@]}" label --local -f - -o json app.kubernetes.io/managed-by=ubuntu-lab \
+            | "${KUBECTL[@]}" create -f - >/dev/null
+    done
+    ;;
+verify)
+    secret_value dib-sysvol-writer 'ssh_host_ed25519_key' host_key
+    secret_value dib-sysvol-writer 'id_ed25519\.pub' authorized_key
+    secret_value dib-sysvol-reader 'id_ed25519' client_key
+    secret_value dib-sysvol-reader 'known_hosts' known_hosts
+    for file in host_key client_key known_hosts; do
+        [[ -s "$work/$file" && -z "$(tail -c1 "$work/$file")" ]] || fail "SYSVOL Secret value $file is empty or lacks its trailing newline"
+    done
+    host_public="$(public_key "$work/host_key")" || fail "The writer host key cannot be read"
+    client_public="$(public_key "$work/client_key")" || fail "The standby client key cannot be read"
+    [[ "$(cut -d' ' -f1,2 "$work/authorized_key")" == "$client_public" ]] || fail "The writer does not authorize the standby client key"
+    [[ "$(cat "$work/known_hosts")" == "$WRITER_ADDRESS $host_public" ]] || fail "The standby does not pin the writer host key at $WRITER_ADDRESS"
+    ;;
+*)
+    fail "usage: $0 create|verify"
+    ;;
+esac

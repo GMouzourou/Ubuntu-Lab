@@ -1,0 +1,14 @@
+apiVersion: helm.cattle.io/v1
+kind: HelmChartConfig
+metadata:
+  name: rke2-multus
+  namespace: kube-system
+  labels:
+    app.kubernetes.io/managed-by: ubuntu-lab
+spec:
+  # Keep 00-multus.conf across reboots so pods recreated before the Multus
+  # DaemonSet restarts do not silently lose their secondary networks.
+  valuesContent: |
+    config:
+      cni_conf:
+        cleanupConfigOnExit: false

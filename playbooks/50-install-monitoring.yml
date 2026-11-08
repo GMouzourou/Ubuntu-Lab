@@ -1,0 +1,374 @@
+---
+- name: Install pinned monitoring and authenticated Grafana
+  hosts: rke2_servers[0]
+  become: true
+  gather_facts: false
+  vars_files:
+    - ../vars/domain-in-a-box.yml
+  vars:
+    chart_name: kube-prometheus-stack
+    chart_release_name: monitoring
+    chart_namespace: monitoring
+    chart_version: "{{ lab_charts.monitoring.version }}"
+    chart_url: "{{ lab_charts.monitoring.url }}"
+    chart_sha256: "{{ lab_charts.monitoring.sha256 }}"
+    monitoring_recovery_approved: false
+    chart_values:
+      defaultRules:
+        rules:
+          etcd: false
+          kubeControllerManager: false
+          kubeSchedulerAlerting: false
+          kubeSchedulerRecording: false
+      kubeControllerManager:
+        enabled: false
+      kubeEtcd:
+        enabled: false
+      kubeScheduler:
+        enabled: false
+      alertmanager:
+        ingress:
+          enabled: false
+        service:
+          type: ClusterIP
+      prometheus:
+        ingress:
+          enabled: false
+        service:
+          type: ClusterIP
+        prometheusSpec:
+          retention: 14d
+          retentionSize: 7GB
+          storageSpec:
+            volumeClaimTemplate:
+              spec:
+                storageClassName: longhorn
+                accessModes: [ReadWriteOnce]
+                resources:
+                  requests:
+                    storage: 10Gi
+      grafana:
+        admin:
+          existingSecret: grafana-admin
+          userKey: admin-user
+          passwordKey: admin-password
+        ingress:
+          enabled: true
+          ingressClassName: traefik
+          hosts:
+            - "grafana.{{ lab_dns_suffix }}"
+          tls:
+            - secretName: grafana-tls
+              hosts:
+                - "grafana.{{ lab_dns_suffix }}"
+        service:
+          type: ClusterIP
+        sidecar:
+          dashboards:
+            enabled: true
+            label: grafana_dashboard
+            labelValue: "1"
+            searchNamespace: monitoring
+        deploymentStrategy:
+          type: Recreate
+        persistence:
+          enabled: true
+          storageClassName: longhorn
+          size: 2Gi
+          annotations:
+            helm.sh/resource-policy: keep
+        grafana.ini:
+          server:
+            root_url: "https://grafana.{{ lab_dns_suffix }}/"
+          security:
+            cookie_secure: true
+          users:
+            allow_sign_up: false
+          auth.anonymous:
+            enabled: false
+    application_kubectl:
+      - /var/lib/rancher/rke2/bin/kubectl
+      - --kubeconfig=/etc/rancher/rke2/rke2.yaml
+      - --request-timeout=330s
+  tasks:
+    - name: Require the initial server first in inventory
+      ansible.builtin.assert:
+        that:
+          - inventory_hostname == rke2_initial_server
+
+    - name: Load only the encrypted application Vault into memory
+      ansible.builtin.include_tasks: ../tasks/load-vault.yml
+      vars:
+        lab_vault_section: applications
+        lab_vault_legacy_file: "{{ lab_project_dir }}/inventory/application-vault.yml"
+        lab_vault_target: application_credentials
+
+    - name: Require Secret encryption on every server
+      ansible.builtin.include_tasks: ../tasks/require-secret-encryption.yml
+
+    - name: Read any existing monitoring namespace
+      ansible.builtin.include_tasks: ../tasks/check-application-namespace.yml
+      vars:
+        application_namespace: "{{ chart_namespace }}"
+
+    - name: Read the existing monitoring release
+      ansible.builtin.command:
+        argv:
+          - /usr/local/bin/helm
+          - --kubeconfig=/etc/rancher/rke2/rke2.yaml
+          - list
+          - --all
+          - --namespace
+          - "{{ chart_namespace }}"
+          - --filter
+          - "^{{ chart_release_name }}$"
+          - --output=json
+      register: monitoring_existing_release
+      changed_when: false
+
+    - name: Read existing cluster-wide monitoring CRDs
+      ansible.builtin.command:
+        argv: "{{ application_kubectl + ['get', 'crd', '-o', 'name'] }}"
+      register: monitoring_existing_crds
+      changed_when: false
+
+    - name: Refuse reusing monitoring CRDs without the existing release
+      ansible.builtin.assert:
+        that:
+          - monitoring_existing_crds.stdout_lines | select('search', '[.]monitoring[.]coreos[.]com$') | list | length == 0 or monitoring_existing_release.stdout
+            | from_json | length > 0
+        fail_msg: Existing Prometheus Operator CRDs need an explicit compatibility and ownership review before this release can be installed.
+
+    - name: Require the workload CA issuer and Longhorn storage class
+      ansible.builtin.command:
+        argv: "{{ application_kubectl + item }}"
+      loop:
+        - [wait, clusterissuer/domain-ca-issuer, --for=condition=Ready, --timeout=300s]
+        - [get, storageclass/longhorn, -o, name]
+      changed_when: false
+
+    - name: Create the project-owned monitoring namespace
+      ansible.builtin.include_tasks: ../tasks/create-application-namespace.yml
+      vars:
+        application_namespace: "{{ chart_namespace }}"
+
+    - name: Check for persisted monitoring claims before importing credentials
+      ansible.builtin.command:
+        argv: "{{ application_kubectl + ['get', 'pvc', '-n', chart_namespace, '-o', 'name'] }}"
+      register: monitoring_existing_claims
+      changed_when: false
+
+    - name: Refuse installing over retained claims without their release
+      ansible.builtin.assert:
+        that:
+          - monitoring_existing_claims.stdout | length == 0 or monitoring_existing_release.stdout | from_json | length > 0
+        fail_msg: Existing monitoring claims without their Helm release require an explicit recovery procedure.
+
+    - name: Resolve Grafana credentials and reuse the original Gitea scrape token
+      ansible.builtin.include_tasks: ../tasks/resolve-application-credential.yml
+      loop:
+        - credential: grafana_admin_password
+          namespace: "{{ chart_namespace }}"
+          secret: grafana-admin
+          data_key: admin-password
+          persistent_data: "{{ monitoring_existing_claims.stdout | length > 0 }}"
+        - credential: gitea_metrics_token
+          namespace: gitea
+          secret: gitea-metrics-auth
+          data_key: token
+          required: true
+      loop_control:
+        loop_var: credential_source
+        label: "{{ credential_source.credential }}"
+
+    - name: Require a strong existing Grafana password and protected Gitea token
+      ansible.builtin.assert:
+        that:
+          - application_credentials.grafana_admin_password | length >= 20
+          - application_credentials.gitea_metrics_token is match('^[A-Za-z0-9_-]{32,}$')
+        fail_msg: Grafana needs a strong administrator password and Gitea's original metrics token.
+      no_log: true
+
+    - name: Create or validate the protected Gitea scrape token for Prometheus
+      ansible.builtin.include_tasks: ../tasks/create-application-secret.yml
+      no_log: true
+      vars:
+        application_secret_namespace: "{{ chart_namespace }}"
+        application_secret_name: gitea-metrics-token
+        application_secret_values:
+          token: "{{ application_credentials.gitea_metrics_token }}"
+        application_persistent_data_exists: false
+
+    - name: Create or validate the immutable Grafana credentials
+      ansible.builtin.include_tasks: ../tasks/create-application-secret.yml
+      no_log: true
+      vars:
+        application_secret_namespace: "{{ chart_namespace }}"
+        application_secret_name: grafana-admin
+        application_secret_values:
+          admin-user: admin
+          admin-password: "{{ application_credentials.grafana_admin_password }}"
+        application_persistent_data_exists: "{{ monitoring_existing_claims.stdout | length > 0 }}"
+
+    - name: Configure the owned Grafana certificate and wait for readiness
+      ansible.builtin.include_tasks: ../tasks/configure-application-certificate.yml
+      vars:
+        application_certificate_name: grafana-tls
+        application_certificate_template: grafana-certificate.yaml.j2
+
+    - name: Install the checksum-pinned monitoring chart without passwords in Helm values
+      ansible.builtin.include_tasks: ../tasks/install-pinned-chart.yml
+      vars:
+        chart_recovery_approved: "{{ monitoring_recovery_approved | bool }}"
+
+    - name: Check the existing Longhorn monitoring network policy
+      ansible.builtin.command:
+        argv: "{{ application_kubectl + ['get', 'networkpolicy/ubuntu-lab-prometheus-longhorn', '-n', 'longhorn-system', '--ignore-not-found', '-o', 'json'] }}"
+      register: monitoring_existing_network_policy
+      changed_when: false
+
+    - name: Refuse replacing an unrelated Longhorn monitoring policy
+      ansible.builtin.assert:
+        that:
+          - (monitoring_existing_network_policy.stdout | from_json).metadata.get('labels', {}).get('app.kubernetes.io/managed-by') == 'ubuntu-lab'
+      when: monitoring_existing_network_policy.stdout | length > 0
+
+    - name: Permit the lab Prometheus pods to reach the Longhorn manager port
+      ansible.builtin.command:
+        argv: "{{ application_kubectl + ['apply', '-f', '-'] }}"
+        stdin: "{{ lookup('ansible.builtin.template', lab_project_dir ~ '/templates/monitoring-longhorn-network-policy.yaml.j2') }}"
+      register: monitoring_network_policy_apply
+      changed_when: "' created' in monitoring_network_policy_apply.stdout or ' configured' in monitoring_network_policy_apply.stdout"
+
+    - name: Check existing lab ServiceMonitors before configuring them
+      ansible.builtin.command:
+        argv: "{{ application_kubectl + ['get', 'servicemonitor/' ~ item, '-n', chart_namespace, '--ignore-not-found', '-o', 'json'] }}"
+      loop:
+        - ubuntu-lab-domain-controllers
+        - ubuntu-lab-longhorn
+        - ubuntu-lab-cert-manager
+        - ubuntu-lab-postgresql
+        - ubuntu-lab-valkey
+        - ubuntu-lab-gitea
+      register: monitoring_existing_monitors
+      changed_when: false
+
+    - name: Refuse replacing an unrelated ServiceMonitor
+      ansible.builtin.assert:
+        that:
+          - (item.stdout | from_json).metadata.get('labels', {}).get('app.kubernetes.io/managed-by') == 'ubuntu-lab'
+        quiet: true
+      loop: "{{ monitoring_existing_monitors.results }}"
+      when: item.stdout | length > 0
+      loop_control:
+        label: "{{ item.item }}"
+
+    - name: Check the existing certificate alert rule before configuring it
+      ansible.builtin.command:
+        argv: "{{ application_kubectl + ['get', 'prometheusrule/ubuntu-lab-certificate-health', '-n', chart_namespace, '--ignore-not-found', '-o', 'json'] }}"
+      register: monitoring_existing_certificate_rule
+      changed_when: false
+
+    - name: Refuse replacing an unrelated certificate alert rule
+      ansible.builtin.assert:
+        that:
+          - (monitoring_existing_certificate_rule.stdout | from_json).metadata.get('labels', {}).get('app.kubernetes.io/managed-by') == 'ubuntu-lab'
+      when: monitoring_existing_certificate_rule.stdout | length > 0
+
+    - name: Configure domain, storage and certificate monitoring
+      ansible.builtin.command:
+        argv: "{{ application_kubectl + ['apply', '-f', '-'] }}"
+        stdin: "{{ lookup('ansible.builtin.template', lab_project_dir ~ '/templates/monitoring-servicemonitors.yaml.j2') }}"
+      register: monitoring_monitors_apply
+      changed_when: "' created' in monitoring_monitors_apply.stdout or ' configured' in monitoring_monitors_apply.stdout"
+
+    - name: Check ownership of the PostgreSQL exporter Deployment
+      ansible.builtin.command:
+        argv: "{{ application_kubectl + ['get', 'deployment/ubuntu-lab-postgresql-exporter', '-n', 'postgres', '--ignore-not-found', '-o', 'json'] }}"
+      register: monitoring_existing_postgres_exporter
+      changed_when: false
+
+    - name: Refuse replacing an unrelated PostgreSQL exporter
+      ansible.builtin.assert:
+        that:
+          - (monitoring_existing_postgres_exporter.stdout | from_json).metadata.get('labels', {}).get('app.kubernetes.io/managed-by') == 'ubuntu-lab'
+      when: monitoring_existing_postgres_exporter.stdout | length > 0
+
+    - name: Check ownership of the PostgreSQL exporter Service
+      ansible.builtin.command:
+        argv: "{{ application_kubectl + ['get', 'service/ubuntu-lab-postgresql-exporter', '-n', 'postgres', '--ignore-not-found', '-o', 'json'] }}"
+      register: monitoring_existing_postgres_service
+      changed_when: false
+
+    - name: Refuse replacing an unrelated PostgreSQL exporter Service
+      ansible.builtin.assert:
+        that:
+          - (monitoring_existing_postgres_service.stdout | from_json).metadata.get('labels', {}).get('app.kubernetes.io/managed-by') == 'ubuntu-lab'
+      when: monitoring_existing_postgres_service.stdout | length > 0
+
+    - name: Check ownership of the PostgreSQL exporter NetworkPolicy
+      ansible.builtin.command:
+        argv: "{{ application_kubectl + ['get', 'networkpolicy/ubuntu-lab-postgresql-exporter', '-n', 'postgres', '--ignore-not-found', '-o', 'json'] }}"
+      register: monitoring_existing_postgres_policy
+      changed_when: false
+
+    - name: Refuse replacing an unrelated PostgreSQL exporter NetworkPolicy
+      ansible.builtin.assert:
+        that:
+          - (monitoring_existing_postgres_policy.stdout | from_json).metadata.get('labels', {}).get('app.kubernetes.io/managed-by') == 'ubuntu-lab'
+      when: monitoring_existing_postgres_policy.stdout | length > 0
+
+    - name: Check ownership of the Valkey metrics Service
+      ansible.builtin.command:
+        argv: "{{ application_kubectl + ['get', 'service/valkey-metrics', '-n', 'valkey', '--ignore-not-found', '-o', 'json'] }}"
+      register: monitoring_existing_valkey_metrics_service
+      changed_when: false
+
+    - name: Refuse replacing an unrelated Valkey metrics Service
+      ansible.builtin.assert:
+        that:
+          - (monitoring_existing_valkey_metrics_service.stdout | from_json).metadata.get('labels', {}).get('app.kubernetes.io/managed-by') == 'ubuntu-lab'
+      when: monitoring_existing_valkey_metrics_service.stdout | length > 0
+
+    - name: Apply the protected application exporters, network path and ServiceMonitors
+      ansible.builtin.command:
+        argv: "{{ application_kubectl + ['apply', '-f', '-'] }}"
+        stdin: "{{ lookup('ansible.builtin.template', lab_project_dir ~ '/templates/monitoring-application-metrics.yaml.j2') }}"
+      register: monitoring_application_metrics_apply
+      changed_when: "' created' in monitoring_application_metrics_apply.stdout or ' configured' in monitoring_application_metrics_apply.stdout"
+
+    - name: Check ownership of the seven Grafana dashboard ConfigMaps
+      ansible.builtin.command:
+        argv: "{{ application_kubectl + ['get', 'configmap/' ~ item, '-n', chart_namespace, '--ignore-not-found', '-o', 'json'] }}"
+      loop:
+        - ubuntu-lab-dashboard-overview
+        - ubuntu-lab-dashboard-longhorn
+        - ubuntu-lab-dashboard-postgresql
+        - ubuntu-lab-dashboard-valkey
+        - ubuntu-lab-dashboard-gitea
+        - ubuntu-lab-dashboard-bind
+        - ubuntu-lab-dashboard-kea
+      register: monitoring_existing_dashboards
+      changed_when: false
+
+    - name: Refuse replacing an unrelated Grafana dashboard ConfigMap
+      ansible.builtin.assert:
+        that:
+          - (item.stdout | from_json).metadata.get('labels', {}).get('app.kubernetes.io/managed-by') == 'ubuntu-lab'
+        quiet: true
+      loop: "{{ monitoring_existing_dashboards.results }}"
+      when: item.stdout | length > 0
+      loop_control:
+        label: "{{ item.item }}"
+
+    - name: Provision the authenticated Ubuntu-Lab overview and six service dashboards
+      ansible.builtin.command:
+        argv: "{{ application_kubectl + ['apply', '-f', '-'] }}"
+        stdin: "{{ lookup('ansible.builtin.template', lab_project_dir ~ '/templates/monitoring-dashboards.yaml.j2') }}"
+      register: monitoring_dashboards_apply
+      changed_when: "' created' in monitoring_dashboards_apply.stdout or ' configured' in monitoring_dashboards_apply.stdout"
+
+    - name: Require the Grafana rollout
+      ansible.builtin.command:
+        argv: "{{ application_kubectl + ['rollout', 'status', 'deployment/monitoring-grafana', '-n', chart_namespace, '--timeout=300s'] }}"
+      changed_when: false

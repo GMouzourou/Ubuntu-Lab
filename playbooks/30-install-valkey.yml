@@ -1,0 +1,326 @@
+---
+- name: Install pinned internal Valkey for application dependencies
+  hosts: rke2_servers[0]
+  become: true
+  gather_facts: false
+  vars:
+    chart_name: valkey
+    chart_namespace: valkey
+    chart_wait_timeout: 5m
+    chart_version: "{{ lab_charts.valkey.version }}"
+    chart_url: "{{ lab_charts.valkey.url }}"
+    chart_sha256: "{{ lab_charts.valkey.sha256 }}"
+    valkey_recovery_approved: false
+    valkey_health_probe: &valkey_health_probe
+      exec:
+        command:
+          - /bin/sh
+          - -ec
+          - >-
+            VALKEYCLI_AUTH="$(cat /valkey-credentials/default)"
+            valkey-cli --tls --cacert /tls/ca.crt --raw ping | grep -Fxq PONG
+      periodSeconds: 10
+      timeoutSeconds: 5
+      failureThreshold: 6
+    chart_values:
+      image:
+        tag: "{{ lab_images.valkey_tag }}"
+      deploymentStrategy: Recreate
+      service:
+        type: ClusterIP
+      serviceAccount:
+        automount: false
+      dataStorage:
+        enabled: true
+        requestedSize: 2Gi
+        className: longhorn
+        keepPvc: true
+      valkeyConfig: |
+        appendonly yes
+        appendfsync everysec
+        maxmemory 512mb
+        maxmemory-policy noeviction
+        tls-auto-reload-interval 60
+      auth:
+        enabled: true
+        usersExistingSecret: valkey-users
+        aclUsers:
+          default:
+            permissions: "-@all +ping"
+          gitea:
+            permissions: "~* &* +@all -@dangerous"
+          metrics:
+            passwordKey: metrics
+            permissions: "~* &* +ping +info +config|get +slowlog|get +client|list"
+      tls:
+        enabled: true
+        existingSecret: valkey-tls
+        serverPublicKey: tls.crt
+        serverKey: tls.key
+        caPublicKey: ca.crt
+      extraValkeySecrets:
+        - name: valkey-auth
+          mountPath: /valkey-credentials
+          defaultMode: 288
+      startupProbe:
+        enabled: true
+        customProbe: *valkey_health_probe
+      livenessProbe:
+        enabled: true
+        customProbe: *valkey_health_probe
+      readinessProbe:
+        enabled: true
+        customProbe: *valkey_health_probe
+      networkPolicy:
+        ingress:
+          - from:
+              - namespaceSelector:
+                  matchLabels:
+                    kubernetes.io/metadata.name: gitea
+                podSelector:
+                  matchLabels:
+                    app.kubernetes.io/name: gitea
+                    app.kubernetes.io/instance: gitea
+            ports:
+              - protocol: TCP
+                port: 6379
+          - from:
+              - namespaceSelector:
+                  matchLabels:
+                    kubernetes.io/metadata.name: monitoring
+                podSelector:
+                  matchLabels:
+                    app.kubernetes.io/name: prometheus
+                    operator.prometheus.io/name: monitoring-kube-prometheus-prometheus
+            ports:
+              - protocol: TCP
+                port: 9121
+      extraContainers:
+        - name: valkey-metrics
+          image: "{{ lab_images.valkey_exporter }}"
+          imagePullPolicy: IfNotPresent
+          args:
+            - --redis.addr=rediss://localhost:6379
+            - --tls-ca-cert-file=/tls/ca.crt
+            - --web.listen-address=:9121
+          env:
+            - name: REDIS_USER
+              value: metrics
+            - name: REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: valkey-users
+                  key: metrics
+          ports:
+            - name: metrics
+              containerPort: 9121
+              protocol: TCP
+          startupProbe:
+            tcpSocket:
+              port: metrics
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 6
+          livenessProbe:
+            tcpSocket:
+              port: metrics
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 6
+          readinessProbe:
+            httpGet:
+              path: /metrics
+              port: metrics
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 6
+          resources:
+            requests: { cpu: 25m, memory: 48Mi }
+            limits: { cpu: 250m, memory: 256Mi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            seccompProfile:
+              type: RuntimeDefault
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: valkey-tls
+              mountPath: /tls
+              readOnly: true
+      resources:
+        requests: { cpu: 50m, memory: 128Mi }
+        limits: { cpu: "1", memory: 1Gi }
+    application_kubectl:
+      - /var/lib/rancher/rke2/bin/kubectl
+      - --kubeconfig=/etc/rancher/rke2/rke2.yaml
+      - --request-timeout=330s
+    application_network_policy_name: ubuntu-lab-valkey-egress
+    application_network_policy_selector:
+      app.kubernetes.io/name: valkey
+      app.kubernetes.io/instance: valkey
+    application_network_policy_types: [Egress]
+    application_network_policy_egress: []
+  tasks:
+    - name: Require the initial server first in inventory
+      ansible.builtin.assert:
+        that:
+          - inventory_hostname == rke2_initial_server
+
+    - name: Load only the encrypted application Vault into memory
+      ansible.builtin.include_tasks: ../tasks/load-vault.yml
+      vars:
+        lab_vault_section: applications
+        lab_vault_legacy_file: "{{ lab_project_dir }}/inventory/application-vault.yml"
+        lab_vault_target: application_credentials
+
+    - name: Require Secret encryption on every server
+      ansible.builtin.include_tasks: ../tasks/require-secret-encryption.yml
+
+    - name: Read any existing Valkey namespace
+      ansible.builtin.include_tasks: ../tasks/check-application-namespace.yml
+      vars:
+        application_namespace: "{{ chart_namespace }}"
+
+    - name: Require the workload CA issuer and Longhorn storage class
+      ansible.builtin.command:
+        argv: "{{ application_kubectl + item }}"
+      loop:
+        - [wait, clusterissuer/domain-ca-issuer, --for=condition=Ready, --timeout=300s]
+        - [get, storageclass/longhorn, -o, name]
+      changed_when: false
+
+    - name: Create the project-owned internal Valkey namespace
+      ansible.builtin.include_tasks: ../tasks/create-application-namespace.yml
+      vars:
+        application_namespace: "{{ chart_namespace }}"
+
+    - name: Read the existing Valkey release
+      ansible.builtin.command:
+        argv:
+          - /usr/local/bin/helm
+          - --kubeconfig=/etc/rancher/rke2/rke2.yaml
+          - list
+          - --all
+          - --namespace
+          - "{{ chart_namespace }}"
+          - --filter
+          - "^{{ chart_name }}$"
+          - --output=json
+      register: valkey_existing_release
+      changed_when: false
+
+    - name: Check for persisted Valkey claims before importing credentials
+      ansible.builtin.command:
+        argv: "{{ application_kubectl + ['get', 'pvc', '-n', chart_namespace, '-o', 'name'] }}"
+      register: valkey_existing_claims
+      changed_when: false
+
+    - name: Refuse installing over retained claims without their release
+      ansible.builtin.assert:
+        that:
+          - valkey_existing_claims.stdout | length == 0 or valkey_existing_release.stdout | from_json | length > 0
+        fail_msg: Existing Valkey claims without their Helm release require an explicit recovery procedure.
+
+    - name: Resolve the original Valkey credentials before importing them
+      ansible.builtin.include_tasks: ../tasks/resolve-application-credential.yml
+      loop:
+        - credential: valkey_health_password
+          namespace: "{{ chart_namespace }}"
+          secret: valkey-auth
+          data_key: default
+          generate: true
+          persistent_data: "{{ valkey_existing_claims.stdout | length > 0 }}"
+        - credential: gitea_valkey_password
+          namespace: "{{ chart_namespace }}"
+          secret: valkey-auth
+          data_key: gitea
+          generate: true
+          persistent_data: "{{ valkey_existing_claims.stdout | length > 0 }}"
+        - credential: valkey_metrics_password
+          namespace: "{{ chart_namespace }}"
+          secret: valkey-users
+          data_key: metrics
+          generate: true
+          persistent_data: "{{ valkey_existing_release.stdout | from_json | length > 0 }}"
+      loop_control:
+        loop_var: credential_source
+        label: "{{ credential_source.credential }}"
+
+    - name: Require distinct strong Valkey credentials
+      ansible.builtin.assert:
+        that:
+          - application_credentials.valkey_health_password | length >= 20
+          - application_credentials.gitea_valkey_password | length >= 20
+          - application_credentials.valkey_metrics_password is match('^[A-Za-z0-9_-]{32,}$')
+          - >-
+            [application_credentials.valkey_health_password, application_credentials.gitea_valkey_password,
+             application_credentials.valkey_metrics_password] | unique | list | length == 3
+        fail_msg: Valkey health, Gitea and metrics credentials must be distinct and strong.
+      no_log: true
+
+    - name: Create or validate the immutable Valkey credentials
+      ansible.builtin.include_tasks: ../tasks/create-application-secret.yml
+      no_log: true
+      vars:
+        application_secret_namespace: "{{ chart_namespace }}"
+        application_secret_name: valkey-auth
+        application_secret_values:
+          default: "{{ application_credentials.valkey_health_password }}"
+          gitea: "{{ application_credentials.gitea_valkey_password }}"
+        application_persistent_data_exists: "{{ valkey_existing_claims.stdout | length > 0 }}"
+
+    - name: Read the original Valkey credentials without displaying them
+      ansible.builtin.command:
+        argv: "{{ application_kubectl + ['get', 'secret/valkey-auth', '-n', chart_namespace, '-o', 'json'] }}"
+      register: valkey_original_secret
+      changed_when: false
+      no_log: true
+
+    - name: Verify the original default and Gitea credentials remain unchanged
+      ansible.builtin.assert:
+        that:
+          - original_secret.metadata.get('labels', {}).get('app.kubernetes.io/managed-by') == 'ubuntu-lab'
+          - original_secret.data.keys() | list | sort == ['default', 'gitea']
+          - original_secret.data == expected_original_secret
+        fail_msg: The existing Valkey default or Gitea credentials differ from their resolved values; refusing to alter them.
+      vars:
+        original_secret: "{{ valkey_original_secret.stdout | from_json }}"
+        expected_original_secret:
+          default: "{{ application_credentials.valkey_health_password | b64encode }}"
+          gitea: "{{ application_credentials.gitea_valkey_password | b64encode }}"
+      no_log: true
+
+    - name: Create or validate the separate combined Valkey ACL users Secret
+      ansible.builtin.include_tasks: ../tasks/create-application-secret.yml
+      no_log: true
+      vars:
+        application_secret_namespace: "{{ chart_namespace }}"
+        application_secret_name: valkey-users
+        application_secret_values:
+          default: "{{ application_credentials.valkey_health_password }}"
+          gitea: "{{ application_credentials.gitea_valkey_password }}"
+          metrics: "{{ application_credentials.valkey_metrics_password }}"
+        application_persistent_data_exists: false
+
+    - name: Configure the owned Valkey certificate and wait for readiness
+      ansible.builtin.include_tasks: ../tasks/configure-application-certificate.yml
+      vars:
+        application_certificate_name: valkey-tls
+        application_certificate_template: valkey-certificate.yaml.j2
+
+    - name: Deny outbound connections from Valkey and its local exporter
+      ansible.builtin.include_tasks: ../tasks/configure-application-network-policy.yml
+
+    - name: Install the checksum-pinned Valkey chart without passwords in Helm values
+      ansible.builtin.include_tasks: ../tasks/install-pinned-chart.yml
+      vars:
+        chart_recovery_approved: "{{ valkey_recovery_approved | bool }}"
+
+    - name: Require the Valkey rollout
+      ansible.builtin.command:
+        argv: "{{ application_kubectl + ['rollout', 'status', 'deployment/valkey', '-n', chart_namespace, '--timeout=300s'] }}"
+      changed_when: false

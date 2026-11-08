@@ -1,0 +1,6 @@
+[Unit]
+Requires=apparmor.service
+After=apparmor.service
+
+[Service]
+ExecStartPre=/usr/sbin/apparmor_parser -r /etc/apparmor.d/cri-containerd.apparmor.d

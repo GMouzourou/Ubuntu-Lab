@@ -1,0 +1,102 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+
+directory=$(mktemp -d /var/lib/ubuntu-lab/charts/postgresql-render.XXXXXX)
+cleanup() {
+    rm -f "$directory/resources.yaml" "$directory/kustomization.yaml" \
+        "$directory/patch.yaml" "$directory/reloader.yaml"
+    rmdir "$directory"
+}
+trap cleanup EXIT
+cat >"$directory/resources.yaml"
+
+cat >"$directory/kustomization.yaml" <<'YAML'
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - resources.yaml
+  - reloader.yaml
+patches:
+  - path: patch.yaml
+replacements:
+  - source:
+      kind: StatefulSet
+      name: postgres
+      fieldPath: "spec.template.spec.containers.[name=postgresql].image"
+    targets:
+      - select:
+          kind: StatefulSet
+          name: postgres
+        fieldPaths:
+          - "spec.template.spec.containers.[name=tls-reloader].image"
+YAML
+
+cat >"$directory/patch.yaml" <<'YAML'
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: postgres
+spec:
+  template:
+    spec:
+      shareProcessNamespace: true
+      containers:
+        - name: tls-reloader
+          image: replaced-from-postgresql-container
+          command: ["/bin/bash", "/scripts/reload.sh"]
+          env:
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+            - name: POSTGRES_TLS_SERVER_NAME
+              value: postgres.{{ chart_namespace }}.svc.cluster.local
+          resources:
+            requests: {cpu: 10m, memory: 16Mi}
+            limits: {cpu: 100m, memory: 64Mi}
+          securityContext:
+            runAsUser: 999
+            runAsGroup: 999
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql/data
+              readOnly: true
+            - name: tls
+              mountPath: /tls
+              readOnly: true
+            - name: tls-reloader-script
+              mountPath: /scripts
+              readOnly: true
+      volumes:
+        - name: tls
+          secret:
+            secretName: postgresql-tls
+            defaultMode: 0640
+        - name: tls-reloader-script
+          configMap:
+            name: postgresql-tls-reloader
+            defaultMode: 0444
+YAML
+
+cat >"$directory/reloader.yaml" <<'YAML'
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: postgresql-tls-reloader
+  namespace: {{ chart_namespace }}
+  labels:
+    app.kubernetes.io/managed-by: Helm
+    ubuntu-lab.io/component: postgresql-tls-reloader
+  annotations:
+    meta.helm.sh/release-name: postgresql
+    meta.helm.sh/release-namespace: {{ chart_namespace }}
+data:
+  reload.sh: |
+{{ lookup('ansible.builtin.file', lab_project_dir ~ '/templates/postgresql-tls-reload.sh.j2') | indent(4, true) }}
+YAML
+
+/var/lib/rancher/rke2/bin/kubectl kustomize "$directory"

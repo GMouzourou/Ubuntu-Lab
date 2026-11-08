@@ -1,0 +1,18 @@
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ application_network_policy_name }}
+  namespace: {{ chart_namespace }}
+  labels:
+    app.kubernetes.io/managed-by: ubuntu-lab
+spec:
+  podSelector:
+    matchLabels: {{ application_network_policy_selector | to_json }}
+  policyTypes: {{ application_network_policy_types | to_json }}
+{# The API omits empty rule lists; explicit policyTypes retain deny-all without perpetual patches. #}
+{% if 'Ingress' in application_network_policy_types and application_network_policy_ingress | length > 0 %}
+  ingress: {{ application_network_policy_ingress | to_json }}
+{% endif %}
+{% if 'Egress' in application_network_policy_types and application_network_policy_egress | length > 0 %}
+  egress: {{ application_network_policy_egress | to_json }}
+{% endif %}

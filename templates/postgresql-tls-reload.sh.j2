@@ -1,0 +1,97 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+mode=${1:-watch}
+tls_directory=${POSTGRES_TLS_DIRECTORY:-/tls}
+server_name=${POSTGRES_TLS_SERVER_NAME:?Missing PostgreSQL TLS server name}
+PGDATA=${PGDATA:?Missing PostgreSQL data directory}
+applied_generation=
+
+if [[ "$mode" != watch && "$mode" != once ]]; then
+    echo "Unsupported PostgreSQL TLS reload operation." >&2
+    exit 1
+fi
+
+log() {
+    printf '%s %s\n' "$(date -u +%FT%TZ)" "$*" >&2
+}
+
+fingerprint() {
+    openssl x509 -in "$1" -noout -fingerprint -sha256
+}
+
+peer_fingerprint() {
+    timeout 10 openssl s_client -starttls postgres \
+        -connect 127.0.0.1:5432 -servername "$server_name" \
+        -verify_hostname "$server_name" -verify_return_error \
+        -CAfile "$1/ca.crt" -showcerts </dev/null 2>/dev/null |
+        openssl x509 -noout -fingerprint -sha256
+}
+
+reload_once() {
+    local generation certificate_key private_key expected actual
+    if ! generation=$(readlink -e "$tls_directory/..data"); then
+        log "ERROR: PostgreSQL TLS Secret projection is unavailable."
+        return 1
+    fi
+    [[ "$generation" != "$applied_generation" ]] || return 0
+
+    if ! openssl verify -CAfile "$generation/ca.crt" \
+        -untrusted "$generation/tls.crt" -purpose sslserver \
+        -verify_hostname "$server_name" "$generation/tls.crt" >/dev/null; then
+        log "ERROR: Invalid PostgreSQL certificate/CA; retaining the serving TLS configuration."
+        return 1
+    fi
+    if ! certificate_key=$(openssl x509 -in "$generation/tls.crt" -pubkey -noout |
+        openssl dgst -sha256) ||
+       ! private_key=$(openssl pkey -in "$generation/tls.key" -passin pass: -pubout |
+        openssl dgst -sha256) ||
+       [[ "$certificate_key" != "$private_key" ]]; then
+        log "ERROR: Invalid or mismatched PostgreSQL private key; retaining the serving TLS configuration."
+        return 1
+    fi
+    if ! expected=$(fingerprint "$generation/tls.crt"); then
+        log "ERROR: Could not identify the candidate PostgreSQL certificate."
+        return 1
+    fi
+    if ! pg_ctl -D "$PGDATA" status >/dev/null; then
+        log "Waiting for PostgreSQL before verifying certificate reload."
+        return 1
+    fi
+
+    if actual=$(peer_fingerprint "$generation") && [[ "$actual" == "$expected" ]]; then
+        applied_generation=$generation
+        log "PostgreSQL serving certificate verified: $expected"
+        return 0
+    fi
+    if ! pg_ctl -D "$PGDATA" reload; then
+        log "ERROR: PostgreSQL certificate reload signal failed."
+        return 1
+    fi
+    for _ in {1..10}; do
+        if actual=$(peer_fingerprint "$generation") && [[ "$actual" == "$expected" ]]; then
+            # Do not acknowledge a generation replaced while reload was in progress.
+            if [[ "$(readlink -e "$tls_directory/..data")" != "$generation" ]]; then
+                log "PostgreSQL TLS projection changed during reload; retrying."
+                return 1
+            fi
+            applied_generation=$generation
+            log "PostgreSQL renewed serving certificate verified: $expected"
+            return 0
+        fi
+        sleep 1
+    done
+    log "ERROR: PostgreSQL did not serve the candidate certificate after reload; retrying without restarting."
+    return 1
+}
+
+if [[ "$mode" == once ]]; then
+    reload_once
+else
+    while true; do
+        if ! reload_once; then
+            log "PostgreSQL TLS reload remains unverified; next attempt in 60 seconds."
+        fi
+        sleep 60
+    done
+fi

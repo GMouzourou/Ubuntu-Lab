@@ -1,0 +1,543 @@
+---
+- name: Install pinned Gitea with protected directory and application dependencies
+  hosts: rke2_servers[0]
+  become: true
+  gather_facts: false
+  vars_files:
+    - ../vars/domain-in-a-box.yml
+  vars:
+    chart_name: gitea
+    chart_namespace: gitea
+    chart_version: "{{ lab_charts.gitea.version }}"
+    chart_url: "{{ lab_charts.gitea.url }}"
+    chart_sha256: "{{ lab_charts.gitea.sha256 }}"
+    gitea_image_digest: "{{ lab_images.gitea_digest }}"
+    gitea_image: "docker.gitea.com/gitea:{{ lab_images.gitea_tag }}-rootless@{{ gitea_image_digest }}"
+    gitea_recovery_approved: false
+    gitea_domain_dn: "{{ 'DC=' ~ (lab_dns_suffix.split('.') | join(',DC=')) }}"
+    gitea_bind_dn: "CN=gitea-ldap,CN=Users,{{ gitea_domain_dn }}"
+    application_domain_dn: "{{ gitea_domain_dn }}"
+    application_directory_account: gitea-ldap
+    application_directory_description: Ubuntu-Lab Gitea LDAP search identity
+    application_directory_reserved_username: gitea-recovery
+    gitea_persistent_data_exists: >-
+      {{ gitea_existing_claims.stdout | length > 0 or
+         gitea_existing_release.stdout | from_json | length > 0 or
+         gitea_database_before.stdout == 'present' or
+         gitea_directory_before.stdout == 'present' }}
+    application_kubectl: "{{ dib_kubectl }}"
+    application_network_policy_name: ubuntu-lab-gitea
+    application_network_policy_selector:
+      app.kubernetes.io/name: gitea
+      app.kubernetes.io/instance: gitea
+    application_network_policy_types: [Ingress, Egress]
+    application_network_policy_ingress:
+      - from:
+          - namespaceSelector:
+              matchLabels:
+                kubernetes.io/metadata.name: kube-system
+        ports:
+          - {protocol: TCP, port: 3000}
+      - from:
+          - ipBlock:
+              cidr: "{{ lab_subnet }}"
+        ports:
+          - {protocol: TCP, port: 2222}
+      - from:
+          - namespaceSelector:
+              matchLabels:
+                kubernetes.io/metadata.name: monitoring
+            podSelector:
+              matchLabels:
+                app.kubernetes.io/name: prometheus
+                operator.prometheus.io/name: monitoring-kube-prometheus-prometheus
+        ports:
+          - {protocol: TCP, port: 3000}
+    application_network_policy_egress:
+      - to:
+          - namespaceSelector:
+              matchLabels:
+                kubernetes.io/metadata.name: postgres
+            podSelector:
+              matchLabels:
+                app.kubernetes.io/name: postgresql
+                app.kubernetes.io/instance: postgresql
+                app.kubernetes.io/component: postgresql
+                app.kubernetes.io/role: standalone
+        ports:
+          - {protocol: TCP, port: 5432}
+      - to:
+          - namespaceSelector:
+              matchLabels:
+                kubernetes.io/metadata.name: valkey
+            podSelector:
+              matchLabels:
+                app.kubernetes.io/name: valkey
+                app.kubernetes.io/instance: valkey
+        ports:
+          - {protocol: TCP, port: 6379}
+      - to:
+          - namespaceSelector:
+              matchLabels:
+                kubernetes.io/metadata.name: kube-system
+            podSelector:
+              matchLabels:
+                k8s-app: kube-dns
+        ports:
+          - {protocol: TCP, port: 53}
+          - {protocol: UDP, port: 53}
+      - to:
+          - ipBlock:
+              cidr: "{{ dib_primary_ip }}/32"
+        ports:
+          - {protocol: TCP, port: 636}
+      - ports:
+          - {protocol: TCP, port: 22}
+          - {protocol: TCP, port: 80}
+          - {protocol: TCP, port: 443}
+    chart_values:
+      global:
+        hostAliases:
+          - ip: "{{ dib_primary_ip }}"
+            hostnames:
+              - "{{ dib_primary_release }}-0.{{ lab_dns_suffix }}"
+      image:
+        tag: "{{ lab_images.gitea_tag }}"
+        digest: "{{ gitea_image_digest }}"
+        rootless: true
+      replicaCount: 1
+      strategy:
+        type: Recreate
+      podSecurityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containerSecurityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        capabilities:
+          drop: [ALL]
+      serviceAccount:
+        create: true
+        automountServiceAccountToken: false
+      service:
+        http:
+          type: ClusterIP
+        ssh:
+          type: LoadBalancer
+          port: 22
+          loadBalancerSourceRanges:
+            - "{{ lab_subnet }}"
+      ingress:
+        enabled: true
+        className: traefik
+        hosts:
+          - host: "git.{{ lab_dns_suffix }}"
+            paths:
+              - path: /
+                pathType: Prefix
+        tls:
+          - secretName: gitea-tls
+            hosts:
+              - "git.{{ lab_dns_suffix }}"
+      persistence:
+        enabled: true
+        size: 10Gi
+        storageClass: longhorn
+        annotations:
+          helm.sh/resource-policy: keep
+      resources:
+        requests: { cpu: 100m, memory: 256Mi }
+        limits: { cpu: "2", memory: 1Gi }
+      postgresql:
+        enabled: false
+      postgresql-ha:
+        enabled: false
+      valkey:
+        enabled: false
+      valkey-cluster:
+        enabled: false
+      extraVolumes:
+        - name: workload-ca
+          secret:
+            secretName: gitea-tls
+            items:
+              - key: ca.crt
+                path: ca.crt
+        - name: combined-ca
+          emptyDir: {}
+      extraInitVolumeMounts:
+        - name: combined-ca
+          mountPath: /ca-bundle
+          readOnly: true
+      extraContainerVolumeMounts:
+        - name: combined-ca
+          mountPath: /ca-bundle
+          readOnly: true
+      preExtraInitContainers:
+        - name: build-ca-bundle
+          image: "{{ gitea_image }}"
+          command:
+            - /bin/sh
+            - -ec
+            - cat /etc/ssl/certs/ca-certificates.crt /workload-ca/ca.crt > /ca-bundle/combined.pem
+          volumeMounts:
+            - name: workload-ca
+              mountPath: /workload-ca
+              readOnly: true
+            - name: combined-ca
+              mountPath: /ca-bundle
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+      postExtraInitContainers:
+        - name: protect-configuration
+          image: "{{ gitea_image }}"
+          command:
+            - /bin/sh
+            - -ec
+            - chmod 700 /data/gitea/conf && chmod 600 /data/gitea/conf/app.ini
+          volumeMounts:
+            - name: data
+              mountPath: /data
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+      deployment:
+        env:
+          - name: SSL_CERT_FILE
+            value: /ca-bundle/combined.pem
+          - name: PGSSLROOTCERT
+            value: /ca-bundle/combined.pem
+      gitea:
+        admin:
+          existingSecret: gitea-admin-auth
+          email: "gitea-recovery@{{ lab_dns_suffix }}"
+          passwordMode: initialOnlyNoReset
+        metrics:
+          enabled: true
+          serviceMonitor:
+            enabled: false
+        ldap:
+          - name: Domain
+            existingSecret: gitea-ldap-auth
+            securityProtocol: LDAPS
+            host: "{{ dib_primary_release }}-0.{{ lab_dns_suffix }}"
+            port: 636
+            userSearchBase: "{{ gitea_domain_dn }}"
+            userFilter: "(&(objectCategory=person)(objectClass=user)(sAMAccountName=%s)(!(userAccountControl:1.2.840.113556.1.4.803:=2)))"
+            adminFilter: "(memberOf:1.2.840.113556.1.4.1941:=CN=Domain Admins,CN=Users,{{ gitea_domain_dn }})"
+            usernameAttribute: sAMAccountName
+            firstnameAttribute: givenName
+            surnameAttribute: sn
+            emailAttribute: mail
+        config:
+          APP_NAME: Ubuntu Lab Git
+          RUN_MODE: prod
+          server:
+            DOMAIN: "git.{{ lab_dns_suffix }}"
+            ROOT_URL: "https://git.{{ lab_dns_suffix }}/"
+            SSH_DOMAIN: "git-ssh.{{ lab_dns_suffix }}"
+            SSH_PORT: 22
+            SSH_LISTEN_PORT: 2222
+            START_SSH_SERVER: true
+          database:
+            DB_TYPE: postgres
+            HOST: postgres.postgres.svc.cluster.local:5432
+            NAME: gitea
+            USER: gitea
+            SSL_MODE: verify-full
+          queue:
+            TYPE: redis
+          cache:
+            ADAPTER: redis
+          session:
+            PROVIDER: redis
+          service:
+            DISABLE_REGISTRATION: true
+            REQUIRE_SIGNIN_VIEW: true
+          actions:
+            ENABLED: false
+        additionalConfigFromEnvs:
+          - name: GITEA__DATABASE__PASSWD
+            valueFrom:
+              secretKeyRef: { name: gitea-app-auth, key: database-password }
+          - name: GITEA__QUEUE__CONN_STR
+            valueFrom:
+              secretKeyRef: { name: gitea-app-auth, key: valkey-url }
+          - name: GITEA__CACHE__HOST
+            valueFrom:
+              secretKeyRef: { name: gitea-app-auth, key: valkey-url }
+          - name: GITEA__SESSION__PROVIDER_CONFIG
+            valueFrom:
+              secretKeyRef: { name: gitea-app-auth, key: valkey-url }
+          - name: GITEA__METRICS__TOKEN
+            valueFrom:
+              secretKeyRef: { name: gitea-metrics-auth, key: token }
+  tasks:
+    - name: Require consistent inventory and the initial server first
+      ansible.builtin.assert:
+        that:
+          - inventory_hostname == rke2_initial_server
+          - inventory_errors | length == 0
+          - lab_dns_suffix is match('^[A-Za-z0-9]+(?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9]+(?:[A-Za-z0-9-]*[A-Za-z0-9])?)+$')
+          - dib_primary_release is match('^[a-z0-9](?:[-a-z0-9]*[a-z0-9])?$')
+          - dib_secondary_release is match('^[a-z0-9](?:[-a-z0-9]*[a-z0-9])?$')
+        fail_msg: "Check the inventory, DNS suffix and controller release names: {{ inventory_errors | join('; ') }}"
+      vars:
+        inventory_errors: "{{ groups['rke2_servers'] | map('extract', hostvars) | list | lab_inventory_errors(hostvars[inventory_hostname]) }}"
+
+    - name: Load only the encrypted application Vault into memory
+      ansible.builtin.include_tasks: ../tasks/load-vault.yml
+      vars:
+        lab_vault_section: applications
+        lab_vault_legacy_file: "{{ lab_project_dir }}/inventory/application-vault.yml"
+        lab_vault_target: application_credentials
+
+    - name: Require Secret encryption on every server
+      ansible.builtin.include_tasks: ../tasks/require-secret-encryption.yml
+
+    - name: Require the application dependencies
+      ansible.builtin.command:
+        argv: "{{ application_kubectl + item }}"
+      loop:
+        - [wait, clusterissuer/domain-ca-issuer, --for=condition=Ready, --timeout=300s]
+        - [get, storageclass/longhorn, -o, name]
+        - [rollout, status, statefulset/postgres, -n, postgres, --timeout=300s]
+        - [rollout, status, deployment/valkey, -n, valkey, --timeout=300s]
+        - [rollout, status, statefulset/dib-primary, -n, dib, --timeout=300s]
+        - [rollout, status, statefulset/dib-secondary, -n, dib, --timeout=300s]
+      changed_when: false
+
+    - name: Read any existing Gitea namespace
+      ansible.builtin.include_tasks: ../tasks/check-application-namespace.yml
+      vars:
+        application_namespace: "{{ chart_namespace }}"
+
+    - name: Create the project-owned Gitea namespace
+      ansible.builtin.include_tasks: ../tasks/create-application-namespace.yml
+      vars:
+        application_namespace: "{{ chart_namespace }}"
+
+    - name: Read the existing Gitea release
+      ansible.builtin.command:
+        argv:
+          - /usr/local/bin/helm
+          - --kubeconfig=/etc/rancher/rke2/rke2.yaml
+          - list
+          - --all
+          - --namespace
+          - "{{ chart_namespace }}"
+          - --filter
+          - "^{{ chart_name }}$"
+          - --output=json
+      register: gitea_existing_release
+      changed_when: false
+
+    - name: Check for persisted Gitea claims before importing credentials
+      ansible.builtin.command:
+        argv: "{{ application_kubectl + ['get', 'pvc', '-n', chart_namespace, '-o', 'name'] }}"
+      register: gitea_existing_claims
+      changed_when: false
+
+    - name: Refuse installing over retained claims without their release
+      ansible.builtin.assert:
+        that:
+          - gitea_existing_claims.stdout | length == 0 or gitea_existing_release.stdout | from_json | length > 0
+        fail_msg: Existing Gitea claims without their Helm release require an explicit recovery procedure.
+
+    - name: Inspect the lab-owned Gitea database and role
+      ansible.builtin.command:
+        argv: "{{ application_kubectl + ['exec', '-i', '-n', 'postgres', 'statefulset/postgres', '-c', 'postgresql', '--', 'bash', '-c', lookup('ansible.builtin.template',
+          lab_project_dir ~ '/templates/gitea-postgresql.sh.j2'), '--', 'inspect'] }}"
+      register: gitea_database_before
+      changed_when: false
+
+    - name: Inspect the lab-owned Gitea directory identity
+      ansible.builtin.command:
+        argv: "{{ application_kubectl + ['exec', '-i', '-n', dib_namespace, dib_primary_release ~ '-0', '-c', 'domain-server', '--', 'bash', '-c', lookup('ansible.builtin.template',
+          lab_project_dir ~ '/templates/application-directory.sh.j2'), '--', 'inspect'] }}"
+      register: gitea_directory_before
+      changed_when: false
+
+    - name: Resolve Gitea credentials and reuse its dependency identities
+      ansible.builtin.include_tasks: ../tasks/resolve-application-credential.yml
+      loop:
+        - credential: domain_admin_password
+          namespace: "{{ dib_namespace }}"
+          secret: dib-credentials
+          data_key: domain-admin-password
+          required: true
+        - credential: gitea_valkey_password
+          namespace: valkey
+          secret: valkey-auth
+          data_key: gitea
+          required: true
+        - credential: gitea_admin_password
+          namespace: "{{ chart_namespace }}"
+          secret: gitea-admin-auth
+          data_key: password
+          persistent_data: "{{ gitea_persistent_data_exists }}"
+        - credential: gitea_database_password
+          namespace: "{{ chart_namespace }}"
+          secret: gitea-app-auth
+          data_key: database-password
+          generate: true
+          persistent_data: "{{ gitea_persistent_data_exists }}"
+        - credential: gitea_ldap_password
+          namespace: "{{ chart_namespace }}"
+          secret: gitea-ldap-auth
+          data_key: bindPassword
+          generate: true
+          persistent_data: "{{ gitea_persistent_data_exists }}"
+        - credential: gitea_metrics_token
+          namespace: "{{ chart_namespace }}"
+          secret: gitea-metrics-auth
+          data_key: token
+          generate: true
+          persistent_data: "{{ gitea_existing_release.stdout | from_json | length > 0 }}"
+      loop_control:
+        loop_var: credential_source
+        label: "{{ credential_source.credential }}"
+
+    - name: Require distinct strong credentials suitable for the connection URL
+      ansible.builtin.assert:
+        that:
+          - application_credentials.gitea_admin_password is match('^[A-Za-z0-9_-]{20,}$')
+          - application_credentials.gitea_database_password is match('^[A-Za-z0-9_-]{20,}$')
+          - application_credentials.gitea_ldap_password is match('^[A-Za-z0-9_-]{20,}$')
+          - application_credentials.gitea_valkey_password is match('^[A-Za-z0-9_-]{20,}$')
+          - application_credentials.gitea_metrics_token is match('^[A-Za-z0-9_-]{32,}$')
+          - >-
+            [application_credentials.gitea_admin_password, application_credentials.gitea_database_password,
+             application_credentials.gitea_ldap_password, application_credentials.gitea_valkey_password,
+             application_credentials.gitea_metrics_token] | unique | list | length == 5
+        fail_msg: Gitea administrator, database, LDAP, Valkey and metrics credentials must be distinct and URL-safe.
+      no_log: true
+
+    - name: Create or validate the local recovery administrator Secret
+      ansible.builtin.include_tasks: ../tasks/create-application-secret.yml
+      no_log: true
+      vars:
+        application_secret_namespace: "{{ chart_namespace }}"
+        application_secret_name: gitea-admin-auth
+        application_secret_values:
+          username: gitea-recovery
+          password: "{{ application_credentials.gitea_admin_password }}"
+        application_persistent_data_exists: "{{ gitea_persistent_data_exists }}"
+
+    - name: Create or validate the LDAP search identity Secret
+      ansible.builtin.include_tasks: ../tasks/create-application-secret.yml
+      no_log: true
+      vars:
+        application_secret_namespace: "{{ chart_namespace }}"
+        application_secret_name: gitea-ldap-auth
+        application_secret_values:
+          bindDn: "{{ gitea_bind_dn }}"
+          bindPassword: "{{ application_credentials.gitea_ldap_password }}"
+        application_persistent_data_exists: "{{ gitea_persistent_data_exists }}"
+
+    - name: Create or validate the database and Valkey connection Secret
+      ansible.builtin.include_tasks: ../tasks/create-application-secret.yml
+      no_log: true
+      vars:
+        application_secret_namespace: "{{ chart_namespace }}"
+        application_secret_name: gitea-app-auth
+        application_secret_values:
+          database-password: "{{ application_credentials.gitea_database_password }}"
+          valkey-url: "rediss://gitea:{{ application_credentials.gitea_valkey_password }}@valkey.valkey.svc.cluster.local:6379/0"
+        application_persistent_data_exists: "{{ gitea_persistent_data_exists }}"
+
+    - name: Create or validate the separate protected Gitea metrics token
+      ansible.builtin.include_tasks: ../tasks/create-application-secret.yml
+      no_log: true
+      vars:
+        application_secret_namespace: "{{ chart_namespace }}"
+        application_secret_name: gitea-metrics-auth
+        application_secret_values:
+          token: "{{ application_credentials.gitea_metrics_token }}"
+        application_persistent_data_exists: false
+
+    - name: Provision or verify the restricted Gitea database without rotating its password
+      ansible.builtin.command:
+        argv: "{{ application_kubectl + ['exec', '-i', '-n', 'postgres', 'statefulset/postgres', '-c', 'postgresql', '--', 'bash', '-c', lookup('ansible.builtin.template',
+          lab_project_dir ~ '/templates/gitea-postgresql.sh.j2'), '--', 'ensure'] }}"
+        stdin: "{{ application_credentials.gitea_database_password }}"
+      register: gitea_database_ensure
+      changed_when: gitea_database_before.stdout == 'absent'
+      no_log: true
+
+    - name: Provision or verify the unprivileged LDAP account and both verified LDAPS binds
+      ansible.builtin.command:
+        argv: "{{ application_kubectl + ['exec', '-i', '-n', dib_namespace, dib_primary_release ~ '-0', '-c', 'domain-server', '--', 'bash', '-c', lookup('ansible.builtin.template',
+          lab_project_dir ~ '/templates/application-directory.sh.j2'), '--', 'ensure'] }}"
+        stdin: "{{ application_credentials.gitea_ldap_password }}"
+      register: gitea_directory_ensure
+      until: gitea_directory_ensure.rc == 0
+      retries: 12
+      delay: 5
+      changed_when: gitea_directory_before.stdout == 'absent'
+      no_log: true
+
+    - name: Configure the owned Gitea certificate and wait for readiness
+      ansible.builtin.include_tasks: ../tasks/configure-application-certificate.yml
+      vars:
+        application_certificate_name: gitea-tls
+        application_certificate_template: gitea-certificate.yaml.j2
+
+    - name: Configure the Gitea ingress and dependency network boundary
+      ansible.builtin.include_tasks: ../tasks/configure-application-network-policy.yml
+
+    - name: Install the checksum-pinned Gitea chart without credentials in Helm values
+      ansible.builtin.include_tasks: ../tasks/install-pinned-chart.yml
+      vars:
+        chart_recovery_approved: "{{ gitea_recovery_approved | bool }}"
+
+    - name: Require the Gitea rollout
+      ansible.builtin.command:
+        argv: "{{ application_kubectl + ['rollout', 'status', 'deployment/gitea', '-n', chart_namespace, '--timeout=300s'] }}"
+      changed_when: false
+
+    - name: Read the HTTPS and SSH load-balancer addresses
+      ansible.builtin.command:
+        argv: "{{ application_kubectl + ['get', item.resource, '-n', item.namespace, '-o', 'jsonpath={.status.loadBalancer.ingress[0].ip}'] }}"
+      loop:
+        - { resource: service/rke2-traefik, namespace: kube-system }
+        - { resource: service/gitea-ssh, namespace: gitea }
+      register: gitea_load_balancers
+      changed_when: false
+
+    - name: Require distinct assigned HTTPS and SSH addresses
+      ansible.builtin.assert:
+        that:
+          - gitea_load_balancers.results[0].stdout | length > 0
+          - gitea_load_balancers.results[1].stdout | length > 0
+          - gitea_load_balancers.results[0].stdout != gitea_load_balancers.results[1].stdout
+        fail_msg: Gitea needs distinct assigned Traefik and SSH load-balancer addresses before DNS can be created.
+
+    - name: Create only the two owned Gitea DNS records or verify they are unchanged
+      ansible.builtin.command:
+        argv: "{{ application_kubectl + ['exec', '-i', '-n', dib_namespace, dib_primary_release ~ '-0', '-c', 'domain-server', '--', 'sh', '-c', lookup('ansible.builtin.template',
+          lab_project_dir ~ '/templates/application-dns.sh.j2')] }}"
+        stdin: "{{ application_credentials.domain_admin_password }}"
+      vars:
+        application_dns_records:
+          - name: "git.{{ lab_dns_suffix }}"
+            address: "{{ gitea_load_balancers.results[0].stdout }}"
+            marker: ubuntu-lab:gitea:http
+          - name: "git-ssh.{{ lab_dns_suffix }}"
+            address: "{{ gitea_load_balancers.results[1].stdout }}"
+            marker: ubuntu-lab:gitea:ssh
+      register: gitea_dns_result
+      changed_when: "'application-dns-created' in gitea_dns_result.stdout"
+      no_log: true

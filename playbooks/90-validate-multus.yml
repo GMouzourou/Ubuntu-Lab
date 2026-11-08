@@ -1,0 +1,118 @@
+---
+- name: Validate disposable address-free macvlan attachments on every RKE2 server
+  hosts: rke2_servers[0]
+  become: true
+  gather_facts: false
+  vars:
+    multus_test_namespace: ubuntu-lab-multus-test
+    multus_test_image: "{{ lab_images.smoke_test }}"
+    multus_kubectl:
+      - /var/lib/rancher/rke2/bin/kubectl
+      - --kubeconfig=/etc/rancher/rke2/rke2.yaml
+      - --request-timeout=330s
+  tasks:
+    - name: Require the first inventory server to be the initial server
+      ansible.builtin.assert:
+        that:
+          - inventory_hostname == rke2_initial_server
+
+    - name: Require the bundled Multus and primary Canal rollouts
+      ansible.builtin.command:
+        argv: "{{ multus_kubectl + ['rollout', 'status', '-n', 'kube-system', 'daemonset/' ~ item, '--timeout=300s'] }}"
+      loop:
+        - rke2-multus
+        - rke2-canal
+      changed_when: false
+
+    - name: Read the Multus DaemonSet arguments
+      ansible.builtin.command:
+        argv: "{{ multus_kubectl + ['get', 'daemonset/rke2-multus', '-n', 'kube-system', '-o', 'jsonpath={.spec.template.spec.containers[0].args}'] }}"
+      register: multus_daemonset_args
+      changed_when: false
+
+    - name: Require Multus to keep its CNI configuration across node restarts
+      ansible.builtin.assert:
+        that:
+          - "'--cleanup-config-on-exit=true' not in (multus_daemonset_args.stdout | from_json)"
+        fail_msg: >-
+          rke2-multus deletes 00-multus.conf on exit, so pods recreated after a reboot
+          can start without secondary networks. Rerun playbooks/20-bootstrap-rke2.yml.
+
+    - name: Create the test namespace and refuse any existing namespace
+      ansible.builtin.command:
+        argv: "{{ multus_kubectl + ['create', 'namespace', multus_test_namespace] }}"
+      changed_when: true
+
+    - name: Run link-only smoke tests with no LAN IP allocation
+      block:
+        - name: Create per-node network attachments and diagnostic pods
+          ansible.builtin.command:
+            argv: "{{ multus_kubectl + ['create', '-f', '-'] }}"
+            stdin: "{{ lookup('ansible.builtin.template', lab_project_dir ~ '/templates/multus-smoke-test.yaml.j2') }}"
+          changed_when: true
+
+        - name: Wait for all diagnostic pods to become Ready
+          ansible.builtin.command:
+            argv: "{{ multus_kubectl + ['wait', '-n', multus_test_namespace, '--for=condition=Ready', '--timeout=300s', 'pods', '--all'] }}"
+          changed_when: false
+
+        - name: Verify primary IPv4, secondary link, and unchanged default routing
+          ansible.builtin.command:
+            argv: "{{ multus_kubectl + ['exec', '-n', multus_test_namespace, 'link-' ~ item, '--', 'sh', '-ec', multus_link_checks] }}"
+          vars:
+            multus_link_checks: |
+              ip link show dev eth0
+              ip -4 addr show dev eth0 | grep -q 'inet '
+              ip link show dev net1
+              secondary_addresses=$(ip -4 addr show dev net1)
+              if printf '%s\n' "$secondary_addresses" | grep -q 'inet '; then
+                echo 'Unexpected LAN IPv4 allocation on net1' >&2
+                exit 1
+              fi
+              routes=$(ip -4 route show default)
+              test -n "$routes"
+              printf '%s\n' "$routes" | grep -Eq ' dev eth0( |$)'
+              if printf '%s\n' "$routes" | grep -Ev ' dev eth0( |$)'; then
+                echo 'Unexpected secondary default route' >&2
+                exit 1
+              fi
+              printf '%s\n' "$routes"
+          loop: "{{ groups['rke2_servers'] }}"
+          changed_when: false
+
+        - name: Read pod placement and Multus network status
+          ansible.builtin.command:
+            argv: "{{ multus_kubectl + ['get', 'pods', '-n', multus_test_namespace, '-o', 'json'] }}"
+          register: multus_test_pods
+          changed_when: false
+
+        - name: Require exactly one address-free secondary attachment per node
+          ansible.builtin.assert:
+            that:
+              - test_pods | length == groups['rke2_servers'] | length
+              - test_pods | map(attribute='spec.nodeName') | sort | list == groups['rke2_servers'] | sort
+              - test_pod.metadata.name == 'link-' ~ test_node
+              - secondary_networks | length == 1
+              - secondary_networks[0].name == multus_test_namespace ~ '/macvlan-' ~ test_node
+              - secondary_networks[0].ips | default([]) | length == 0
+              - not (secondary_networks[0].default | default(false))
+          loop: "{{ groups['rke2_servers'] }}"
+          loop_control:
+            loop_var: test_node
+          vars:
+            test_pods: "{{ (multus_test_pods.stdout | from_json)['items'] }}"
+            test_pod: "{{ test_pods | selectattr('spec.nodeName', 'equalto', test_node) | first }}"
+            secondary_networks: "{{ test_pod.metadata.annotations['k8s.v1.cni.cncf.io/network-status'] | from_json | selectattr('interface', 'defined') | selectattr('interface',
+              'equalto', 'net1') | list }}"
+      always:
+        - name: Remove the namespace and all owned test resources
+          ansible.builtin.command:
+            argv: "{{ multus_kubectl + ['delete', 'namespace', multus_test_namespace, '--wait=true', '--timeout=300s'] }}"
+          changed_when: true
+
+        - name: Verify no test namespace remains
+          ansible.builtin.command:
+            argv: "{{ multus_kubectl + ['get', 'namespace', multus_test_namespace, '--ignore-not-found', '-o', 'name'] }}"
+          register: multus_test_cleanup
+          changed_when: false
+          failed_when: multus_test_cleanup.rc != 0 or multus_test_cleanup.stdout | trim != ''

@@ -1,0 +1,124 @@
+---
+- name: Validate two-replica V2 storage and cross-node persistent data
+  hosts: rke2_servers[0]
+  become: true
+  gather_facts: false
+  vars:
+    longhorn_test_namespace: ubuntu-lab-longhorn-test
+    longhorn_test_image: "{{ lab_images.smoke_test }}"
+    longhorn_kubectl:
+      - /var/lib/rancher/rke2/bin/kubectl
+      - --kubeconfig=/etc/rancher/rke2/rke2.yaml
+      - --request-timeout=630s
+  tasks:
+    - name: Create the disposable storage-test namespace and refuse any existing one
+      ansible.builtin.command:
+        argv: "{{ longhorn_kubectl + ['create', 'namespace', longhorn_test_namespace] }}"
+      changed_when: true
+
+    - name: Exercise a disposable V2 volume
+      block:
+        - name: Create a 1 GiB claim and writer on the first node
+          ansible.builtin.command:
+            argv: "{{ longhorn_kubectl + ['create', '-f', '-'] }}"
+            stdin: "{{ lookup('ansible.builtin.template', lab_project_dir ~ '/templates/longhorn-smoke-test.yaml.j2') }}"
+          vars:
+            longhorn_test_phase: writer
+          changed_when: true
+
+        - name: Wait for the writer to mount and write its volume
+          ansible.builtin.command:
+            argv: "{{ longhorn_kubectl + ['wait', '-n', longhorn_test_namespace, '--for=condition=Ready', '--timeout=600s', 'pod/writer'] }}"
+          changed_when: false
+
+        - name: Read the bound persistent-volume name
+          ansible.builtin.command:
+            argv: "{{ longhorn_kubectl + ['get', 'pvc/probe', '-n', longhorn_test_namespace, '-o', 'jsonpath={.spec.volumeName}'] }}"
+          register: longhorn_test_volume
+          changed_when: false
+          failed_when: longhorn_test_volume.rc != 0 or longhorn_test_volume.stdout | trim == ''
+
+        - name: Require a healthy V2 volume with two configured replicas
+          ansible.builtin.command:
+            argv: "{{ longhorn_kubectl + ['get', 'volumes.longhorn.io', longhorn_test_volume.stdout, '-n', 'longhorn-system', '-o', 'json'] }}"
+          register: longhorn_test_state
+          changed_when: false
+          retries: 60
+          delay: 5
+          until: >-
+            longhorn_test_state.rc == 0 and
+            (longhorn_test_state.stdout | from_json).spec.dataEngine == 'v2' and
+            (longhorn_test_state.stdout | from_json).spec.numberOfReplicas == 2 and
+            (longhorn_test_state.stdout | from_json).status.robustness == 'healthy'
+
+        - name: Read the actual volume replicas
+          ansible.builtin.command:
+            argv: "{{ longhorn_kubectl + ['get', 'replicas.longhorn.io', '-n', 'longhorn-system', '-l', 'longhornvolume=' ~ longhorn_test_volume.stdout, '-o', 'json']
+              }}"
+          register: longhorn_test_replicas
+          changed_when: false
+
+        - name: Require two running V2 replicas on distinct approved nodes
+          ansible.builtin.assert:
+            that:
+              - replicas | length == 2
+              - replicas | map(attribute='spec.nodeID') | unique | list | length == 2
+              - replicas | map(attribute='spec.nodeID') | difference(groups['rke2_servers']) | length == 0
+              - replicas | selectattr('spec.dataEngine', 'equalto', 'v2') | list | length == 2
+              - replicas | selectattr('status.currentState', 'equalto', 'running') | list | length == 2
+          vars:
+            replicas: "{{ (longhorn_test_replicas.stdout | from_json)['items'] }}"
+
+        - name: Delete the writer and allow a normal volume detach
+          ansible.builtin.command:
+            argv: "{{ longhorn_kubectl + ['delete', 'pod/writer', '-n', longhorn_test_namespace, '--wait=true', '--timeout=300s'] }}"
+          changed_when: true
+
+        - name: Wait for the volume to detach before moving it
+          ansible.builtin.command:
+            argv: "{{ longhorn_kubectl + ['wait', 'volumes.longhorn.io/' ~ longhorn_test_volume.stdout, '-n', 'longhorn-system', '--for=jsonpath={.status.state}=detached',
+              '--timeout=300s'] }}"
+          changed_when: false
+
+        - name: Create a reader on the second node using the same claim
+          ansible.builtin.command:
+            argv: "{{ longhorn_kubectl + ['create', '-f', '-'] }}"
+            stdin: "{{ lookup('ansible.builtin.template', lab_project_dir ~ '/templates/longhorn-smoke-test.yaml.j2') }}"
+          vars:
+            longhorn_test_phase: reader
+          changed_when: true
+
+        - name: Wait for the reader to verify the persisted data
+          ansible.builtin.command:
+            argv: "{{ longhorn_kubectl + ['wait', '-n', longhorn_test_namespace, '--for=condition=Ready', '--timeout=600s', 'pod/reader'] }}"
+          changed_when: false
+
+        - name: Verify the exact data from the new node
+          ansible.builtin.command:
+            argv: "{{ longhorn_kubectl + ['exec', '-n', longhorn_test_namespace, 'reader', '--', 'cat', '/data/probe'] }}"
+          register: longhorn_test_read
+          changed_when: false
+          failed_when: longhorn_test_read.rc != 0 or longhorn_test_read.stdout | trim != 'ubuntu-lab-longhorn-v2'
+      always:
+        - name: Remove the owned test namespace, pods, and claim
+          ansible.builtin.command:
+            argv: "{{ longhorn_kubectl + ['delete', 'namespace', longhorn_test_namespace, '--wait=true', '--timeout=600s'] }}"
+          changed_when: true
+
+        - name: Verify storage-test namespace cleanup
+          ansible.builtin.command:
+            argv: "{{ longhorn_kubectl + ['get', 'namespace', longhorn_test_namespace, '--ignore-not-found', '-o', 'name'] }}"
+          register: longhorn_namespace_cleanup
+          changed_when: false
+          failed_when: longhorn_namespace_cleanup.rc != 0 or longhorn_namespace_cleanup.stdout | trim != ''
+
+        - name: Wait for the disposable Longhorn volume to be reclaimed
+          ansible.builtin.command:
+            argv: "{{ longhorn_kubectl + ['get', 'volumes.longhorn.io', longhorn_test_volume.stdout, '-n', 'longhorn-system', '--ignore-not-found', '-o', 'name']
+              }}"
+          register: longhorn_volume_cleanup
+          changed_when: false
+          retries: 60
+          delay: 5
+          until: longhorn_volume_cleanup.rc == 0 and longhorn_volume_cleanup.stdout | trim == ''
+          when: longhorn_test_volume is defined and longhorn_test_volume.stdout | default('') | length > 0

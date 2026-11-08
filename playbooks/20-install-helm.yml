@@ -1,0 +1,93 @@
+---
+- name: Install the pinned Helm 3 client on the initial RKE2 server
+  hosts: rke2_servers
+  become: true
+  gather_facts: true
+  tasks:
+    - name: Install and validate Helm on the initial server only
+      when: inventory_hostname == rke2_initial_server
+      block:
+        - name: Require the supported Linux amd64 platform
+          ansible.builtin.assert:
+            that:
+              - ansible_facts.system == 'Linux'
+              - ansible_facts.architecture == 'x86_64'
+            fail_msg: This Helm archive is pinned for Linux amd64 only.
+
+        - name: Check for an existing Helm client
+          ansible.builtin.stat:
+            path: /usr/local/bin/helm
+          register: helm_binary
+
+        - name: Read the existing Helm version
+          ansible.builtin.command:
+            argv:
+              - /usr/local/bin/helm
+              - version
+              - --short
+          register: helm_existing_version
+          changed_when: false
+          when: helm_binary.stat.exists
+
+        - name: Refuse to replace an unexpected Helm version
+          ansible.builtin.assert:
+            that:
+              - helm_existing_version.stdout.split('+')[0] == helm_version
+            fail_msg: An existing Helm version differs from the project pin; resolve it explicitly.
+          when: helm_binary.stat.exists
+
+        - name: Install Helm when absent
+          when: not helm_binary.stat.exists
+          block:
+            - name: Create temporary Helm download storage
+              ansible.builtin.tempfile:
+                state: directory
+                prefix: ubuntu-lab-helm-
+              register: helm_workdir
+
+            - name: Download the checksum-pinned Helm archive
+              ansible.builtin.get_url:
+                url: "https://get.helm.sh/helm-{{ helm_version }}-linux-amd64.tar.gz"
+                dest: "{{ helm_workdir.path }}/helm.tar.gz"
+                checksum: "sha256:{{ helm_archive_sha256 }}"
+                mode: "0600"
+
+            - name: Extract the verified Helm archive
+              ansible.builtin.unarchive:
+                src: "{{ helm_workdir.path }}/helm.tar.gz"
+                dest: "{{ helm_workdir.path }}"
+                remote_src: true
+
+            - name: Install the Helm executable
+              ansible.builtin.copy:
+                src: "{{ helm_workdir.path }}/linux-amd64/helm"
+                dest: /usr/local/bin/helm
+                remote_src: true
+                owner: root
+                group: root
+                mode: "0755"
+          always:
+            - name: Remove temporary Helm download storage
+              ansible.builtin.file:
+                path: "{{ helm_workdir.path }}"
+                state: absent
+              when: helm_workdir is defined and helm_workdir.path is defined
+
+        - name: Verify the installed Helm version
+          ansible.builtin.command:
+            argv:
+              - /usr/local/bin/helm
+              - version
+              - --short
+          register: helm_installed_version
+          changed_when: false
+          failed_when: helm_installed_version.rc != 0 or helm_installed_version.stdout.split('+')[0] != helm_version
+
+        - name: Verify Helm can read the existing cluster releases
+          ansible.builtin.command:
+            argv:
+              - /usr/local/bin/helm
+              - list
+              - --all-namespaces
+              - --kubeconfig=/etc/rancher/rke2/rke2.yaml
+          changed_when: false

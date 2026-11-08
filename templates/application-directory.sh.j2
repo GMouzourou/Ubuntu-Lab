@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+mode=${1:?Specify inspect or ensure}
+if [[ "$mode" != inspect && "$mode" != ensure ]]; then
+    echo "Unsupported directory operation." >&2
+    exit 1
+fi
+
+account={{ application_directory_account | quote }}
+description={{ application_directory_description | quote }}
+reserved_username={{ application_directory_reserved_username | default('', true) | quote }}
+domain_dn={{ application_domain_dn | quote }}
+domain={{ lab_dns_suffix | quote }}
+bind_dn="CN=$account,CN=Users,$domain_dn"
+users=$(samba-tool user list)
+if [[ -n "$reserved_username" ]] && grep -Fxiq "$reserved_username" <<<"$users"; then
+    echo "The local recovery username conflicts with an existing domain account." >&2
+    exit 1
+fi
+
+changed=false
+if ! grep -Fxiq "$account" <<<"$users"; then
+    if [[ "$mode" == inspect ]]; then
+        echo absent
+        exit 0
+    fi
+    IFS= read -r password
+    [[ -n "$password" ]] || { echo "Missing LDAP password." >&2; exit 1; }
+    printf '%s\n%s\n' "$password" "$password" |
+        samba-tool user create "$account" --use-username-as-cn --description="$description" >/dev/null
+    samba-tool user setexpiry "$account" --noexpiry >/dev/null
+    changed=true
+fi
+
+details=$(samba-tool user show "$account" --attributes=description,primaryGroupID,userAccountControl,memberOf)
+if ! grep -Fxiq "dn: $bind_dn" <<<"$details" ||
+   ! grep -Fxq "description: $description" <<<"$details" ||
+   ! grep -Fxq 'primaryGroupID: 513' <<<"$details" ||
+   ! grep -Fxq 'userAccountControl: 66048' <<<"$details" ||
+   grep -qi '^memberOf:' <<<"$details"; then
+    echo "The existing LDAP account is not the expected unprivileged lab-owned identity." >&2
+    exit 1
+fi
+
+if [[ "$mode" == inspect ]]; then
+    echo present
+    exit 0
+fi
+if [[ "$changed" != true ]]; then
+    IFS= read -r password
+    [[ -n "$password" ]] || { echo "Missing LDAP password." >&2; exit 1; }
+fi
+for controller in {{ dib_primary_release | quote }} {{ dib_secondary_release | quote }}; do
+    printf 'username = %s\npassword = %s\n' "$account" "$password" |
+        ldbsearch -H "ldaps://$controller-0.$domain" \
+        --simple-bind-dn="$bind_dn" --use-kerberos=off -A /dev/stdin \
+        --option='tls verify peer=ca_and_name' \
+        -b "$domain_dn" -s base '(objectClass=domain)' dn >/dev/null
+done
+unset password
+if [[ "$changed" == true ]]; then
+    echo changed
+else
+    echo unchanged
+fi

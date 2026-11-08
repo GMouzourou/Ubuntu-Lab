@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+mode=${1:?Specify inspect or ensure}
+if [[ "$mode" != inspect && "$mode" != ensure ]]; then
+    echo "Unsupported PostgreSQL metrics operation." >&2
+    exit 1
+fi
+
+IFS= read -r POSTGRES_ADMIN_PASSWORD
+[[ -n "$POSTGRES_ADMIN_PASSWORD" ]] || { echo "Missing PostgreSQL administrator password." >&2; exit 1; }
+export POSTGRES_ADMIN_PASSWORD
+
+psql_admin() {
+    PGPASSWORD="$POSTGRES_ADMIN_PASSWORD" psql -v ON_ERROR_STOP=1 -X -q \
+        -U "$POSTGRES_USER" -d postgres "$@"
+}
+
+role_count=$(psql_admin -tAc "SELECT count(*) FROM pg_roles WHERE rolname = 'ubuntu_lab_metrics'")
+changed=false
+
+if [[ "$role_count" == 0 ]]; then
+    if [[ "$mode" == inspect ]]; then
+        echo absent
+        exit 0
+    fi
+
+    IFS= read -r METRICS_PASSWORD
+    [[ "$METRICS_PASSWORD" =~ ^[A-Za-z0-9_-]{32,}$ ]] || {
+        echo "Missing or invalid PostgreSQL metrics password." >&2
+        exit 1
+    }
+    export METRICS_PASSWORD
+    psql_admin <<'SQL'
+\getenv metrics_password METRICS_PASSWORD
+SET password_encryption = 'scram-sha-256';
+CREATE ROLE ubuntu_lab_metrics LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD :'metrics_password';
+GRANT pg_monitor TO ubuntu_lab_metrics;
+COMMENT ON ROLE ubuntu_lab_metrics IS 'ubuntu-lab:postgres-metrics';
+SQL
+    changed=true
+elif [[ "$role_count" != 1 ]]; then
+    echo "The PostgreSQL metrics role could not be inspected safely." >&2
+    exit 1
+fi
+
+safe_role=$(psql_admin -tAc "
+    SELECT count(*) FROM pg_roles r
+    WHERE r.rolname = 'ubuntu_lab_metrics' AND r.rolcanlogin AND r.rolinherit
+      AND NOT r.rolsuper AND NOT r.rolcreatedb AND NOT r.rolcreaterole
+      AND NOT r.rolreplication AND NOT r.rolbypassrls
+      AND shobj_description(r.oid, 'pg_authid') = 'ubuntu-lab:postgres-metrics'
+      AND pg_has_role(r.oid, 'pg_monitor', 'member')
+      AND NOT EXISTS (
+          SELECT 1 FROM pg_auth_members m
+          WHERE m.member = r.oid AND m.roleid <> 'pg_monitor'::regrole
+      )")
+if [[ "$safe_role" != 1 ]]; then
+    echo "The PostgreSQL metrics role is not the expected restricted lab-owned identity." >&2
+    exit 1
+fi
+
+if [[ "$mode" == inspect ]]; then
+    echo present
+    exit 0
+fi
+
+if [[ "$changed" != true ]]; then
+    IFS= read -r METRICS_PASSWORD
+    [[ "$METRICS_PASSWORD" =~ ^[A-Za-z0-9_-]{32,}$ ]] || {
+        echo "Missing or invalid PostgreSQL metrics password." >&2
+        exit 1
+    }
+fi
+PGPASSWORD="$METRICS_PASSWORD" psql -v ON_ERROR_STOP=1 -X -q \
+    -U ubuntu_lab_metrics -d postgres -c 'SELECT 1' >/dev/null
+unset POSTGRES_ADMIN_PASSWORD METRICS_PASSWORD
+
+if [[ "$changed" == true ]]; then
+    echo created
+else
+    echo unchanged
+fi

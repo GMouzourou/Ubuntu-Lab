@@ -1,0 +1,13 @@
+---
+- name: Read the existing application namespace
+  ansible.builtin.command:
+    argv: "{{ application_kubectl + ['get', 'namespace/' ~ application_namespace, '--ignore-not-found', '-o', 'json'] }}"
+  register: application_existing_namespace
+  changed_when: false
+
+- name: Refuse adoption of an unrelated application namespace
+  ansible.builtin.assert:
+    that:
+      - (application_existing_namespace.stdout | from_json).metadata.get('labels', {}).get('app.kubernetes.io/managed-by') == 'ubuntu-lab'
+    fail_msg: "Namespace {{ application_namespace }} is not owned by Ubuntu-Lab; implicit adoption is forbidden."
+  when: application_existing_namespace.stdout | length > 0
